@@ -114,6 +114,7 @@ h1, h2, h3, p { margin: 0; } h1, h2, h3 { font-family: "Space Grotesk", sans-ser
 .sticker-button b { color: var(--green); font-size: 13px; }
 .toast-region { position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; z-index: 1000; width: min(100% - 32px, 520px); transform: translateX(-50%); display: grid; gap: 8px; pointer-events: none; visibility: visible; opacity: 1; }
 .toast { min-height: 48px; padding: 13px 16px; display: flex; gap: 10px; align-items: flex-start; color: #fff; background: var(--navy); border-radius: 16px; box-shadow: 0 10px 24px rgba(14,27,42,.25); font-weight: 700; animation: toast-in .2s ease; visibility: visible; opacity: 1; }
+.toast-copy { white-space: pre-line; }
 .toast.error { background: #751e1e; } .toast.success { background: var(--green); } .reaction { position: fixed; left: 50%; top: 25%; z-index: 20; display: grid; justify-items: center; animation: float-up 2.5s ease forwards; pointer-events: none; }
 .reaction-emoji { font-size: 54px; filter: drop-shadow(0 5px 8px rgba(0,0,0,.18)); } .reaction small { color: var(--navy); background: var(--surface); padding: 3px 8px; border-radius: 9px; font-weight: 800; }
 .audio-reaction { pointer-events: auto; animation-name: audio-float-up; }

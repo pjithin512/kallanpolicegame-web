@@ -26,7 +26,7 @@ const state = {
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
-  timer: 60, timerInterval: null, roundStartedAt: null, busy: false, reactionCutoff: 0, reactionKeys: new Set()
+  timer: 60, timerInterval: null, roundStartedAt: null, busy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
 };
 const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
@@ -106,7 +106,7 @@ function notify(message, type = "") {
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
   toast.setAttribute("role", type === "error" ? "alert" : "status");
-  toast.innerHTML = `<span>${type === "error" ? "⚠️" : type === "success" ? "✓" : "💬"}</span><span>${escapeHTML(message)}</span>`;
+  toast.innerHTML = `<span>${type === "error" ? "⚠️" : type === "success" ? "✓" : "💬"}</span><span class="toast-copy">${escapeHTML(message)}</span>`;
   region.append(toast);
   setTimeout(() => toast.remove(), 4200);
 }
@@ -335,10 +335,10 @@ async function joinRoom(roomCode) {
     if (!players[state.playerId] && room.gameStarted) throw new Error("Game already started. Cannot join.");
     const realUsers = Object.values(players).filter((player) => player?.playerType !== "Bot").length;
     if (!players[state.playerId] && realUsers >= 10) throw new Error("Room is full. Maximum 10 real users allowed.");
-    if (!await registerPlayerInRoom(code, room)) throw new Error("This room is full or the game has already started.");
+    if (!await registerPlayerInRoom(code, room)) throw new Error(room.gameStarted === true || room.startingGame === true ? "Game already started. You cannot join this game." : "Could not join this room. Please try again.");
     localStorage.setItem("lastRoom", code);
     await enterRoom(code);
-  } catch (error) { notify(error.message || "Could not join this room.", "error"); }
+  } catch (error) { notify(error.message || "Could not join this room. Please try again.", "error"); }
   finally { state.busy = false; }
 }
 
@@ -396,13 +396,13 @@ async function joinRandomRoom() {
     await set(ref(db, `rooms/${roomCode}`), { isPublic: true, gameStarted: false, startingGame: false, host: state.playerId, maxScore: 2000, players, createdAt: timestamp, createdReadable: new Date(timestamp).toISOString() });
     localStorage.setItem("lastRoom", roomCode);
     await enterRoom(roomCode);
-  } catch (error) { notify(error.message || "Could not find a room.", "error"); }
+  } catch (error) { notify(error.message || "Could not join a room. Please try again.", "error"); }
   finally { state.busy = false; }
 }
 
 async function enterRoom(code) {
   closeSubscriptions();
-  state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null; state.messageKeys = new Set(); state.messagesReady = false;
+  state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.messageKeys = new Set(); state.messagesReady = false;
   state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
@@ -410,7 +410,7 @@ async function enterRoom(code) {
 }
 function subscribeToRoom() {
   state.unsubscribers.push(onValue(roomRef(), (snapshot) => {
-    if (!snapshot.exists()) { notify("This room has been closed.", "error"); leaveRoom(false); return; }
+    if (!snapshot.exists()) { notify("Room no longer exists.", "error"); leaveRoom(false); return; }
     const room = snapshot.val() || {};
     state.players = room.players || {}; state.host = room.host || ""; state.maxScore = Number(room.maxScore || 2000);
     if (state.view === "room" && !state.players[state.playerId]) {
@@ -419,7 +419,9 @@ function subscribeToRoom() {
       return;
     }
     state.gameStarted = room.gameStarted === true; state.startingGame = room.startingGame === true;
-    state.isShuffling = room.isShuffling === true; state.result = room.result || null; state.winner = room.winner || null;
+    const nextResult = room.result || null;
+    if (state.resultReady && nextResult !== state.result && /^(✅|❌)/.test(nextResult)) notify(nextResult, nextResult.startsWith("✅") ? "success" : "error");
+    state.result = nextResult; state.resultReady = true; state.isShuffling = room.isShuffling === true; state.winner = room.winner || null;
     const nextRoundStartedAt = room.roundStartedAt || null;
     if (state.gameStarted && !state.isShuffling && nextRoundStartedAt !== state.roundStartedAt) {
       state.roundStartedAt = nextRoundStartedAt;
@@ -434,7 +436,14 @@ function subscribeToRoom() {
     state.messages = nextMessages;
     state.messageKeys = new Set(Object.keys(nextMessages));
     state.messagesReady = true;
-    if (!state.chatOpen) newMessages.filter((message) => message.senderId !== state.playerId).slice(-3).forEach((message) => notify(`${message.sender || "Player"}: ${message.message || "New message"}`, "success"));
+    const incomingMessages = newMessages.filter((message) => message.senderId !== state.playerId);
+    const incomingMessage = incomingMessages[incomingMessages.length - 1];
+    if (!state.chatOpen && incomingMessage) {
+      const sender = incomingMessage.sender?.toString().trim() || "New message";
+      const text = incomingMessage.message?.toString().trim() || "";
+      const preview = text.length > 75 ? `${text.slice(0, 75)}…` : text;
+      notify(`${sender}\n${preview}`, "success");
+    }
     render();
   }));
   state.unsubscribers.push(onChildAdded(roomRef("reactions"), (snapshot) => {
@@ -475,20 +484,19 @@ async function setMaxScore(value) {
   if (isHost() && Number.isInteger(parsed) && parsed >= 2000) await set(roomRef("maxScore"), parsed);
 }
 async function markReady() {
-  if (!me()?.name?.trim()) return notify("Add your name before marking ready.", "error");
+  if (!me()?.name?.trim()) return notify("Please Fill Your Name...", "error");
   await update(roomRef(`players/${state.playerId}`), { isReady: !me().isReady, lastSeen: serverTimestamp() });
 }
 async function removePlayer(id) {
   const player = state.players[id];
   if (!isHost() || !player || id === state.playerId || state.gameStarted || state.startingGame) return;
-  if (player.isReady) return notify("A ready player cannot be removed.", "error");
+  if (player.isReady) return notify("The player is already ready or cannot be removed now.", "error");
   if (!confirm(`Remove ${player.name || "this player"} from the room?`)) return;
   try {
     const targetSnapshot = await get(roomRef(`players/${id}`));
     const currentPlayer = targetSnapshot.val();
-    if (!currentPlayer || currentPlayer.isReady === true) return notify("This player is already ready or has left.", "error");
+    if (!currentPlayer || currentPlayer.isReady === true) return notify("The player is already ready or cannot be removed now.", "error");
     await update(roomRef(), { [`players/${id}`]: null, [`removedPlayers/${id}`]: true });
-    notify("Player removed from the room.", "success");
   } catch (error) {
     notify("Could not remove this player. Try again.", "error");
   }
@@ -497,29 +505,35 @@ async function startGame() {
   const players = playerList();
   if (!isHost()) return;
   if (players.length < 3) return notify("At least 3 players are required to start.", "error");
-  if (!players.every((player) => player.isReady)) return notify("Everyone must be ready first.", "error");
-  await set(roomRef("startingGame"), true);
-  const shuffledPlayers = shuffled(players);
-  const assignedRoles = roundRoles(shuffledPlayers.length);
-  const updates = { gameStarted: true, startingGame: false, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
-  shuffledPlayers.forEach((player, index) => { updates[`players/${player.id}/role`] = assignedRoles[index]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
-  await update(roomRef(), updates);
+  if (!players.every((player) => player.isReady)) return notify("Could not start the game. Please try again.", "error");
+  try {
+    await set(roomRef("startingGame"), true);
+    const shuffledPlayers = shuffled(players);
+    const assignedRoles = roundRoles(shuffledPlayers.length);
+    const updates = { gameStarted: true, startingGame: false, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
+    shuffledPlayers.forEach((player, index) => { updates[`players/${player.id}/role`] = assignedRoles[index]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
+    await update(roomRef(), updates);
+  } catch (_) {
+    await update(roomRef(), { startingGame: false }).catch(() => {});
+    notify("Could not start the game. Please try again.", "error");
+  }
 }
 async function restartGame() {
   if (!isHost()) return;
   const updates = { gameStarted: false, startingGame: false, result: null, winner: null, isShuffling: false };
   playerList().forEach((player) => { updates[`players/${player.id}/role`] = ""; updates[`players/${player.id}/isReady`] = false; });
-  await update(roomRef(), updates); notify("New round is ready.", "success");
+  await update(roomRef(), updates);
 }
 async function guess(targetId) {
   const current = me(); const target = state.players[targetId];
   if (!current || current.role !== "Police" || state.result || !target) return;
   const correct = target.role === "Thief";
-  const message = correct ? `✅ Correct! ${target.name || "The player"} was the Thief.` : `❌ Wrong guess. ${target.name || "That player"} is not the Thief.`;
+  const guessedName = target.name?.trim() || "Unnamed player";
+  const thiefName = playerList().find((player) => player.role === "Thief")?.name?.trim() || "Unnamed player";
+  const message = correct ? `✅ Police guessed ${guessedName} correctly: ${thiefName} was the Thief!` : `❌ Wrong guess! 😅 Police guessed ${guessedName}. ${thiefName} was the real Thief.`;
   const updates = { result: message };
   updates[`players/${current.id}/score`] = Number(current.score || 0) + (correct ? 1000 : -500);
   await update(roomRef(), updates);
-  notify(message, correct ? "success" : "error");
   await new Promise((resolve) => setTimeout(resolve, 5000));
   if (!state.gameStarted || state.result !== message || state.isShuffling) return;
   await update(roomRef(), { isShuffling: true });
@@ -571,7 +585,6 @@ async function sendMessage(message) {
   const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
   const sender = me()?.name?.trim() || "Unnamed player";
   await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
-  notify("Message sent.", "success");
 }
 async function sendReaction(emoji) {
   const sender = me()?.name?.trim() || "Player";
