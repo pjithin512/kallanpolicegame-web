@@ -365,6 +365,11 @@ function subscribeToRoom() {
     if (!snapshot.exists()) { notify("This room has been closed.", "error"); leaveRoom(false); return; }
     const room = snapshot.val() || {};
     state.players = room.players || {}; state.host = room.host || ""; state.maxScore = Number(room.maxScore || 2000);
+    if (state.view === "room" && !state.players[state.playerId]) {
+      notify("You were removed from this room.", "error");
+      leaveRoom(false);
+      return;
+    }
     state.gameStarted = room.gameStarted === true; state.startingGame = room.startingGame === true;
     state.isShuffling = room.isShuffling === true; state.result = room.result || null; state.winner = room.winner || null;
     const nextRoundStartedAt = room.roundStartedAt || null;
@@ -418,9 +423,19 @@ async function markReady() {
   await update(roomRef(`players/${state.playerId}`), { isReady: !me().isReady, lastSeen: serverTimestamp() });
 }
 async function removePlayer(id) {
-  if (!isHost() || state.players[id]?.isReady) return;
-  await remove(roomRef(`players/${id}`));
-  notify("Player removed from the room.", "success");
+  const player = state.players[id];
+  if (!isHost() || !player || id === state.playerId || state.gameStarted || state.startingGame) return;
+  if (player.isReady) return notify("A ready player cannot be removed.", "error");
+  if (!confirm(`Remove ${player.name || "this player"} from the room?`)) return;
+  try {
+    const targetSnapshot = await get(roomRef(`players/${id}`));
+    const currentPlayer = targetSnapshot.val();
+    if (!currentPlayer || currentPlayer.isReady === true) return notify("This player is already ready or has left.", "error");
+    await update(roomRef(), { [`players/${id}`]: null, [`removedPlayers/${id}`]: true });
+    notify("Player removed from the room.", "success");
+  } catch (error) {
+    notify("Could not remove this player. Try again.", "error");
+  }
 }
 async function startGame() {
   const players = playerList();
@@ -466,6 +481,18 @@ async function reshuffleRoles() {
   const updates = { result: null, isShuffling: false, guessTimedOut: false, roundStartedAt: serverTimestamp() };
   shuffled(players).forEach((player, index) => { updates[`players/${player.id}/role`] = rolePool[index]; });
   await update(roomRef(), updates);
+}
+async function manualReshuffle() {
+  if (!isHost() || !state.gameStarted || state.isShuffling) return;
+  try {
+    await update(roomRef(), { isShuffling: true });
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await reshuffleRoles();
+    notify("Roles reshuffled for the next round.", "success");
+  } catch (_) {
+    await update(roomRef(), { isShuffling: false }).catch(() => {});
+    notify("Could not reshuffle roles. Try again.", "error");
+  }
 }
 async function endGame() {
   if (!isHost()) return;
@@ -587,7 +614,12 @@ function gameView() {
     ${scoreboard()}${isHost() ? hostControls() : ""}`}`;
 }
 function scoreboard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); return `<section class="panel scoreboard"><div class="scoreboard-head"><div class="panel-title">Scoreboard</div><button class="icon-button" data-action="scoreboard">${materialIcon(state.scoreboardOpen ? "keyboard_arrow_up" : "keyboard_arrow_down")}</button></div>${state.scoreboardOpen ? `<div class="scoreboard-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${player.isOnline ? "Online" : "Offline"} · ${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : ""}</section>`; }
-function hostControls() { return `<section class="host-card"><div class="panel-title">${materialIcon("settings")} Host controls</div><div class="stack"><button class="button coral" data-action="end-game">${materialIcon("stop_circle")} <span>${state.result?.startsWith("🏁") ? "End room" : "End game and show scores"}</span></button>${state.result?.startsWith("🏁") ? `<button class="button outline" data-action="restart">${materialIcon("replay")} <span>Play another round</span></button>` : ""}</div></section>`; }
+function hostControls() {
+  const policeMissing = !playerList().some((player) => player.role === "Police");
+  const reshuffleReason = policeMissing ? "The Police role is still unavailable." : "The police did not choose a thief in time.";
+  const canReshuffle = state.gameStarted && !state.result && !state.isShuffling && (policeMissing || state.timer <= 0);
+  return `<section class="host-card"><div class="panel-title">${materialIcon("settings")} Host controls</div><div class="stack">${canReshuffle ? `<div class="reshuffle-notice">${escapeHTML(reshuffleReason)}</div><button class="button purple" data-action="reshuffle">${materialIcon("shuffle")} <span>Reshuffle roles</span></button>` : ""}<button class="button coral" data-action="end-game">${materialIcon("stop_circle")} <span>${state.result?.startsWith("🏁") ? "End room" : "End game and show scores"}</span></button>${state.result?.startsWith("🏁") ? `<button class="button outline" data-action="restart">${materialIcon("replay")} <span>Play another round</span></button>` : ""}</div></section>`;
+}
 function finalCard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); const winner = sorted[0]; return `<section class="panel final-card"><div class="panel-title">🏆 <span>Final scores</span></div>${winner ? `<div class="winner"><span class="winner-icon">★</span><span class="winner-name">${escapeHTML(winner.name || "Unnamed player")}</span><span class="winner-score">${Number(winner.score || 0)}</span></div><div class="final-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : `<p>Final scores are ready.</p>`}</section>`; }
 function shufflingView() { return `<section class="shuffle-card"><span class="shuffle-icon">${materialIcon("shuffle")}</span><h2>Roles are shuffling…</h2><p>Please wait while Police and Thief are reassigned for the next round.</p><span class="spinner dark-spinner"></span></section>`; }
 function chatDock() { const sorted = Object.values(state.messages || {}).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)).slice(-3); return `${state.chatOpen ? `<div class="chat-box"><div class="chat-head">${materialIcon("forum")} <span>Live chat</span><button class="icon-button" data-action="chat-close">${materialIcon("close")}</button></div><div class="messages">${sorted.length ? sorted.map((message) => `<div class="message"><strong>${escapeHTML(message.sender)}:</strong> ${escapeHTML(message.message)}</div>`).join("") : `<span class="helper">No messages yet. Say hello!</span>`}</div><form class="chat-form" data-form="chat"><input name="message" placeholder="Say something…" maxlength="160" autocomplete="off"><button>${materialIcon("send")}</button></form></div>` : `<button class="chat-preview" data-action="chat-open">${materialIcon("forum")} <span>Show messages</span></button>`}<nav class="dock"><button class="dock-item" data-action="chat-open"><span class="dock-icon message-icon">${materialIcon(state.chatOpen ? "chat_bubble" : "mark_chat_unread")}</span><span class="dock-label">Messages</span></button><button class="dock-item" data-action="emoji"><span class="dock-icon reaction-icon">${materialIcon("emoji_emotions")}</span><span class="dock-label">React</span></button><button class="dock-item" data-action="mic"><span class="dock-icon mic-icon ${audioState.mic ? "" : "is-off"}">${materialIcon(audioState.mic ? "mic" : "mic_off")}</span><span class="dock-label">${audioState.mic ? "Mute" : "Unmute"}</span></button><button class="dock-item" data-action="sound"><span class="dock-icon sound-icon ${audioState.speaker ? "" : "is-off"}">${materialIcon(audioState.speaker ? "volume_up" : "volume_off")}</span><span class="dock-label">${audioState.speaker ? "Sound" : "Muted"}</span></button><button class="dock-item" data-action="speaker"><span class="dock-icon speaker-icon">${materialIcon("phone_in_talk")}</span><span class="dock-label">Speaker</span></button></nav>`; }
@@ -600,7 +632,7 @@ function bindEvents() {
     if (action === "appearance") return showAppearance(); if (action === "close-modal") return closeModal(); if (action === "join") return joinRoom($("#room-code")?.value || ""); if (action === "create") return createRoom(); if (action === "random") return joinRandomRoom();
     if (action === "tutorial") return window.open("https://www.youtube.com/watch?v=QovcaTYNLlE", "_blank", "noopener"); if (action === "ready") return markReady(); if (action === "start") return startGame(); if (action === "remove-player") return removePlayer(element.dataset.playerId);
     if (action === "share") return shareRoom(); if (action === "leave") return leaveRoom(); if (action === "scoreboard") { state.scoreboardOpen = !state.scoreboardOpen; return render(); }
-    if (action === "guess") return guess(element.dataset.playerId); if (action === "end-game") return endGame(); if (action === "restart") return restartGame(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
+    if (action === "guess") return guess(element.dataset.playerId); if (action === "reshuffle") return manualReshuffle(); if (action === "end-game") return endGame(); if (action === "restart") return restartGame(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
     if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return notify("Browser audio output follows your device speaker settings.");
   }));
   document.querySelectorAll("[data-theme]").forEach((button) => button.addEventListener("click", () => { setTheme(button.dataset.theme); closeModal(); }));
