@@ -209,7 +209,8 @@ async function registerPlayerInRoom(code) {
 }
 
 async function joinRoom(roomCode) {
-  const code = roomCode.trim().toUpperCase();
+  const trimmedCode = roomCode.trim();
+  const code = trimmedCode.toLowerCase().startsWith("room_") ? trimmedCode : trimmedCode.toUpperCase();
   if (!code) return notify("Please enter a room code.", "error");
   if (state.busy) return;
   state.busy = true;
