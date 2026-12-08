@@ -26,7 +26,7 @@ const state = {
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [],
-  timer: 60, timerInterval: null, busy: false, reactionCutoff: 0, reactionKeys: new Set()
+  timer: 60, timerInterval: null, roundStartedAt: null, busy: false, reactionCutoff: 0, reactionKeys: new Set()
 };
 const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
@@ -78,6 +78,14 @@ function playerList() { return Object.values(state.players || {}); }
 function me() { return state.players[state.playerId]; }
 function isHost() { return state.host === state.playerId; }
 function initials(name = "?") { return name.trim() ? name.trim().slice(0, 1).toUpperCase() : "?"; }
+function shuffled(items) {
+  const values = [...items];
+  for (let index = values.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [values[index], values[swapIndex]] = [values[swapIndex], values[index]];
+  }
+  return values;
+}
 function notify(message, type = "") {
   const region = $("#toast-region");
   const toast = document.createElement("div");
@@ -359,8 +367,12 @@ function subscribeToRoom() {
     state.players = room.players || {}; state.host = room.host || ""; state.maxScore = Number(room.maxScore || 2000);
     state.gameStarted = room.gameStarted === true; state.startingGame = room.startingGame === true;
     state.isShuffling = room.isShuffling === true; state.result = room.result || null; state.winner = room.winner || null;
-    if (state.gameStarted && !state.timerInterval) startTimer(room.roundStartedAt);
-    if (!state.gameStarted) clearInterval(state.timerInterval);
+    const nextRoundStartedAt = room.roundStartedAt || null;
+    if (state.gameStarted && !state.isShuffling && nextRoundStartedAt !== state.roundStartedAt) {
+      state.roundStartedAt = nextRoundStartedAt;
+      startTimer(nextRoundStartedAt);
+    }
+    if (!state.gameStarted || state.isShuffling) clearInterval(state.timerInterval);
     render();
   }));
   state.unsubscribers.push(onValue(roomRef("messages"), (snapshot) => { state.messages = snapshot.val() || {}; render(); }));
@@ -436,6 +448,24 @@ async function guess(targetId) {
   updates[`players/${current.id}/score`] = Number(current.score || 0) + (correct ? 1000 : -500);
   await update(roomRef(), updates);
   notify(message, correct ? "success" : "error");
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+  if (!state.gameStarted || state.result !== message || state.isShuffling) return;
+  await update(roomRef(), { isShuffling: true });
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  await reshuffleRoles();
+}
+async function reshuffleRoles() {
+  const playersSnapshot = await get(roomRef("players"));
+  const players = Object.values(playersSnapshot.val() || {});
+  if (players.length < 3) {
+    await update(roomRef(), { isShuffling: false });
+    return;
+  }
+  const rolePool = shuffled(roles);
+  while (rolePool.length < players.length) rolePool.push(...shuffled(roles));
+  const updates = { result: null, isShuffling: false, guessTimedOut: false, roundStartedAt: serverTimestamp() };
+  shuffled(players).forEach((player, index) => { updates[`players/${player.id}/role`] = rolePool[index]; });
+  await update(roomRef(), updates);
 }
 async function endGame() {
   if (!isHost()) return;
@@ -559,8 +589,9 @@ function gameView() {
 function scoreboard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); return `<section class="panel scoreboard"><div class="scoreboard-head"><div class="panel-title">Scoreboard</div><button class="icon-button" data-action="scoreboard">${materialIcon(state.scoreboardOpen ? "keyboard_arrow_up" : "keyboard_arrow_down")}</button></div>${state.scoreboardOpen ? `<div class="scoreboard-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${player.isOnline ? "Online" : "Offline"} · ${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : ""}</section>`; }
 function hostControls() { return `<section class="host-card"><div class="panel-title">${materialIcon("settings")} Host controls</div><div class="stack"><button class="button coral" data-action="end-game">${materialIcon("stop_circle")} <span>${state.result?.startsWith("🏁") ? "End room" : "End game and show scores"}</span></button>${state.result?.startsWith("🏁") ? `<button class="button outline" data-action="restart">${materialIcon("replay")} <span>Play another round</span></button>` : ""}</div></section>`; }
 function finalCard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); const winner = sorted[0]; return `<section class="panel final-card"><div class="panel-title">🏆 <span>Final scores</span></div>${winner ? `<div class="winner"><span class="winner-icon">★</span><span class="winner-name">${escapeHTML(winner.name || "Unnamed player")}</span><span class="winner-score">${Number(winner.score || 0)}</span></div><div class="final-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : `<p>Final scores are ready.</p>`}</section>`; }
+function shufflingView() { return `<section class="shuffle-card"><span class="shuffle-icon">${materialIcon("shuffle")}</span><h2>Roles are shuffling…</h2><p>Please wait while Police and Thief are reassigned for the next round.</p><span class="spinner dark-spinner"></span></section>`; }
 function chatDock() { const sorted = Object.values(state.messages || {}).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)).slice(-3); return `${state.chatOpen ? `<div class="chat-box"><div class="chat-head">${materialIcon("forum")} <span>Live chat</span><button class="icon-button" data-action="chat-close">${materialIcon("close")}</button></div><div class="messages">${sorted.length ? sorted.map((message) => `<div class="message"><strong>${escapeHTML(message.sender)}:</strong> ${escapeHTML(message.message)}</div>`).join("") : `<span class="helper">No messages yet. Say hello!</span>`}</div><form class="chat-form" data-form="chat"><input name="message" placeholder="Say something…" maxlength="160" autocomplete="off"><button>${materialIcon("send")}</button></form></div>` : `<button class="chat-preview" data-action="chat-open">${materialIcon("forum")} <span>Show messages</span></button>`}<nav class="dock"><button class="dock-item" data-action="chat-open"><span class="dock-icon message-icon">${materialIcon(state.chatOpen ? "chat_bubble" : "mark_chat_unread")}</span><span class="dock-label">Messages</span></button><button class="dock-item" data-action="emoji"><span class="dock-icon reaction-icon">${materialIcon("emoji_emotions")}</span><span class="dock-label">React</span></button><button class="dock-item" data-action="mic"><span class="dock-icon mic-icon ${audioState.mic ? "" : "is-off"}">${materialIcon(audioState.mic ? "mic" : "mic_off")}</span><span class="dock-label">${audioState.mic ? "Mute" : "Unmute"}</span></button><button class="dock-item" data-action="sound"><span class="dock-icon sound-icon ${audioState.speaker ? "" : "is-off"}">${materialIcon(audioState.speaker ? "volume_up" : "volume_off")}</span><span class="dock-label">${audioState.speaker ? "Sound" : "Muted"}</span></button><button class="dock-item" data-action="speaker"><span class="dock-icon speaker-icon">${materialIcon("phone_in_talk")}</span><span class="dock-label">Speaker</span></button></nav>`; }
-function roomView() { const content = state.gameStarted ? gameView() : (state.result?.startsWith("🏁") ? finalCard() : lobbyView()); return `<main class="room-app"><header class="room-header"><div class="room-title">Room: ${escapeHTML(state.roomCode)}</div><button class="icon-button" data-action="share" title="Share room">${materialIcon("share")}</button><button class="icon-button exit-button" data-action="leave" title="Quit room">${materialIcon("logout")}</button></header><div class="room-main">${content}</div>${chatDock()}</main>`; }
+function roomView() { const content = state.gameStarted ? (state.isShuffling ? shufflingView() : gameView()) : (state.result?.startsWith("🏁") ? finalCard() : lobbyView()); return `<main class="room-app"><header class="room-header"><div class="room-title">Room: ${escapeHTML(state.roomCode)}</div><button class="icon-button" data-action="share" title="Share room">${materialIcon("share")}</button><button class="icon-button exit-button" data-action="leave" title="Quit room">${materialIcon("logout")}</button></header><div class="room-main">${content}</div>${chatDock()}</main>`; }
 function render() { document.documentElement.classList.toggle("dark", state.theme === "dark"); $("#app").innerHTML = state.view === "home" ? homeView() : roomView(); bindEvents(); }
 
 function bindEvents() {
