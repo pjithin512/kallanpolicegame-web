@@ -40,6 +40,8 @@ const roleMalayalam = { Police: "പോലീസ്", Thief: "കള്ളൻ", 
 const botNames = ["Arjun", "Meera", "Ravi", "Ananya", "Vikram", "Diya", "Kiran", "Nikhil", "Isha", "Aarav", "Aadhya", "Kabir", "Tara", "Rohan", "Neha", "Aditya", "Priya", "Varun", "Ishita", "Manav", "Sana", "Rahul", "Kavya", "Dev"];
 const emojis = ["😍", "😂", "🔥", "👍", "❤️", "👏", "🎉", "😎", "😢", "🤔", "🥳", "🤯", "👀", "🙌", "💯", "💔", "🎯", "😡", "😭", "😆", "🤗", "😲", "🤩", "🙈", "🤪", "😴", "👻", "🌟", "👋", "🤝"];
 const stickerCatalogUrl = "https://raw.githubusercontent.com/pjithin512/police_theif_game_assets/main/assets/";
+const playStoreUrl = "https://play.google.com/store/apps/details?id=com.devkerala.policetheifgame";
+const playStoreAppUrl = "market://details?id=com.devkerala.policetheifgame";
 const fallbackAudioStickers = [
   ["🕵️‍♂️", "CBI", "stickers/cbi.png", "movie_dialogues/cbi.mp3"],
   ["👴", "Anjooran", "stickers/anjooran.png", "movie_dialogues/anjooran.mp3"],
@@ -653,6 +655,17 @@ function shareRoom() {
   const text = `🎮 Join my Police • Thief game room!\nRoom Code: ${state.roomCode}\n${link}`;
   if (navigator.share) navigator.share({ title: "Police • Thief", text, url: link }).catch(() => {}); else { navigator.clipboard?.writeText(text); notify("Room link copied.", "success"); }
 }
+function openApp() {
+  if (!/Android/i.test(navigator.userAgent)) {
+    window.open(playStoreUrl, "_blank", "noopener");
+    return;
+  }
+  let fallbackTimer = setTimeout(() => {
+    if (document.visibilityState === "visible") window.location.assign(playStoreUrl);
+  }, 900);
+  window.addEventListener("pagehide", () => clearTimeout(fallbackTimer), { once: true });
+  window.location.assign(playStoreAppUrl);
+}
 
 function homeView() {
   return `<main class="screen"><header class="topbar"><button class="icon-button" data-action="appearance" title="Appearance settings">${materialIcon("tune")}</button></header><div class="entry-content">
@@ -661,6 +674,7 @@ function homeView() {
       <label class="field"><span class="field-icon">${materialIcon("vpn_key")}</span><input id="room-code" maxlength="8" placeholder="ROOM1234" aria-label="Room code" autocomplete="off"></label>
       <button class="button primary" data-action="join">${materialIcon("login")} <span>Join room</span></button><button class="button outline" data-action="create">${materialIcon("add_circle")} <span>Create a new room</span></button>
       <div class="divider">OR</div><button class="button coral" data-action="random" ${state.randomBusy ? "disabled aria-busy=\"true\"" : ""}>${state.randomBusy ? '<span class="spinner" aria-hidden="true"></span><span>Finding a room...</span>' : `${materialIcon("shuffle")} <span>Join a random room</span>`}</button>
+      <button class="button app-button" data-action="open-app">${materialIcon("smartphone")} <span>Open app</span></button>
     </div></section><button class="tutorial" data-action="tutorial">${materialIcon("play_circle")}&nbsp; How to play · എങ്ങനെ കളിക്കാം?</button>
   </div></main>`;
 }
@@ -702,7 +716,7 @@ function bindEvents() {
   document.querySelectorAll("[data-action]").forEach((element) => element.addEventListener("click", async () => {
     const action = element.dataset.action;
     if (action === "appearance") return showAppearance(); if (action === "close-modal") return closeModal(); if (action === "join") return joinRoom($("#room-code")?.value || ""); if (action === "create") return createRoom(); if (action === "random") return joinRandomRoom();
-    if (action === "tutorial") return window.open("https://www.youtube.com/watch?v=QovcaTYNLlE", "_blank", "noopener"); if (action === "ready") return markReady(); if (action === "start") return startGame(); if (action === "remove-player") return removePlayer(element.dataset.playerId);
+    if (action === "tutorial") return window.open("https://www.youtube.com/watch?v=QovcaTYNLlE", "_blank", "noopener"); if (action === "open-app") return openApp(); if (action === "ready") return markReady(); if (action === "start") return startGame(); if (action === "remove-player") return removePlayer(element.dataset.playerId);
     if (action === "share") return shareRoom(); if (action === "leave") return leaveRoom(); if (action === "scoreboard") { state.scoreboardOpen = !state.scoreboardOpen; return render(); }
     if (action === "guess") return guess(element.dataset.playerId); if (action === "reshuffle") return manualReshuffle(); if (action === "end-game") return endGame(); if (action === "restart") return restartGame(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
     if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return enableSound();
