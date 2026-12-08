@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import {
-  getDatabase, ref, get, set, update, remove, push, onValue,
+  getDatabase, ref, get, set, update, remove, push, onValue, onChildAdded,
   onDisconnect, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js";
 
@@ -26,7 +26,7 @@ const state = {
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [],
-  timer: 60, timerInterval: null, busy: false
+  timer: 60, timerInterval: null, busy: false, reactionCutoff: 0, reactionKeys: new Set()
 };
 const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
@@ -35,6 +35,37 @@ const roles = ["Police", "Thief", "King", "Minister", "Queen", "Soldier", "Villa
 const roleMalayalam = { Police: "പോലീസ്", Thief: "കള്ളൻ", King: "രാജാവ്", Minister: "മന്ത്രി", Queen: "രാജ്ഞി", Soldier: "സൈനികൻ", Villager: "ഗ്രാമവാസി", Hunter: "വേട്ടക്കാരൻ", Prince: "രാജകുമാരൻ", Princess: "രാജകുമാരി" };
 const botNames = ["Arjun", "Meera", "Ravi", "Ananya", "Vikram", "Diya", "Kiran", "Nikhil", "Isha", "Aarav", "Aadhya", "Kabir", "Tara", "Rohan", "Neha", "Aditya", "Priya", "Varun", "Ishita", "Manav", "Sana", "Rahul", "Kavya", "Dev"];
 const emojis = ["😍", "😂", "🔥", "👍", "❤️", "👏", "🎉", "😎", "😢", "🤔", "🥳", "🤯", "👀", "🙌", "💯", "💔", "🎯", "😡", "😭", "😆", "🤗", "😲", "🤩", "🙈", "🤪", "😴", "👻", "🌟", "👋", "🤝"];
+const stickerCatalogUrl = "https://raw.githubusercontent.com/pjithin512/police_theif_game_assets/main/assets/";
+const audioStickers = [
+  ["🕵️‍♂️", "CBI", "stickers/cbi.png", "movie_dialogues/cbi.mp3"],
+  ["👴", "Anjooran", "stickers/anjooran.png", "movie_dialogues/anjooran.mp3"],
+  ["🤥", "Cheating", "stickers/cheating.png", "movie_dialogues/cheating.mp3"],
+  ["💡", "I Am the Answer", "stickers/iamthe_answer.png", "movie_dialogues/iamthe answer.mp3"],
+  ["🎬", "Nadeshan", "stickers/nadeshan.png", "movie_dialogues/nadeshan.mp3"],
+  ["👉", "Ramabadrane Thalliyavan", "stickers/ramabadrane_thalliyavan.png", "movie_dialogues/ramabadrane_thalliyavan.mp3"],
+  ["👮", "Varanam Induchhodan", "stickers/varanam_induchhodan.png", "movie_dialogues/varanam_induchhodan.mp3"],
+  ["💍", "Kalyana Raman", "stickers/kalyana_raman.png", "movie_dialogues/kalyana_raman.mp3"],
+  ["🌸", "Nandanam", "stickers/nandanam.png", "movie_dialogues/nandanam.mp3"],
+  ["💕", "Premam", "stickers/premam.png", "movie_dialogues/premam.mp3"],
+  ["🎉", "Innu Vishu", "stickers/innuvishu.png", "movie_dialogues/innuvishu.mp3"],
+  ["🥁", "Beat 1", "stickers/beat1.png", "movie_dialogues/beat1.mp3"],
+  ["🎭", "Mohanlal 1", "stickers/mohanlal1.png", "movie_dialogues/mohanlal1.mp3"],
+  ["😎", "Madhvan 1", "stickers/madhvan1.png", "movie_dialogues/madhvan1.mp3"],
+  ["🕺", "Punjab 2", "stickers/punjab2.png", "movie_dialogues/punjab2.mp3"],
+  ["🎶", "Punjabi 1", "stickers/punjabi1.png", "movie_dialogues/punjabi1.mp3"],
+  ["🎤", "Madhvan", "stickers/madhvan.png", "movie_dialogues/madhvan.mp3"],
+  ["👑", "Kuberan", "stickers/kuberan.png", "movie_dialogues/kuberan.mp3"],
+  ["🐯", "Pulival", "stickers/pulival1.png", "movie_dialogues/pulival1.mp3"],
+  ["🏡", "Vellanakalude Naadu 2", "stickers/vellanakalude_naadu_2.png", "movie_dialogues/vellanakalude_naadu_2.mp3"],
+  ["🏠", "Vellanakalude Naadu 1", "stickers/vellanakalude_naadu_1.png", "movie_dialogues/vellanakalude_naadu_1.mp3"],
+  ["🔊", "Dialogue 1", "stickers/dialogue1.png", "movie_dialogues/dialogue1.mp3"],
+  ["✨", "Thilakkam", "stickers/thilakkam.png", "movie_dialogues/thilakkam.mp3"],
+  ["😄", "Nagendran", "stickers/nagendran.png", "movie_dialogues/nagendran.mp3"],
+  ["🎙️", "Pyari", "stickers/malayalam_dialog_18.png", "movie_dialogues/malayalam_dialog_18.mp3"],
+  ["🎙️", "Ramanan", "stickers/malayalam_dialog_15.png", "movie_dialogues/malayalam_dialog_15.mp3"],
+  ["🎙️", "Leelakrishna", "stickers/malayalam_dialog_13.png", "movie_dialogues/malayalam_dialog_13.mp3"],
+  ["🎙️", "Srank", "stickers/malayalam_dialog_11.png", "movie_dialogues/malayalam_dialog_11.mp3"]
+].map(([emoji, label, image, audio]) => ({ emoji, label, image, audio }));
 
 function roomRef(path = "") { return ref(db, `rooms/${state.roomCode}${path ? `/${path}` : ""}`); }
 function playerList() { return Object.values(state.players || {}); }
@@ -292,6 +323,7 @@ async function joinRandomRoom() {
 async function enterRoom(code) {
   closeSubscriptions();
   state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null;
+  state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
   await updatePresence(true);
@@ -308,6 +340,20 @@ function subscribeToRoom() {
     render();
   }));
   state.unsubscribers.push(onValue(roomRef("messages"), (snapshot) => { state.messages = snapshot.val() || {}; render(); }));
+  state.unsubscribers.push(onChildAdded(roomRef("reactions"), (snapshot) => {
+    const key = snapshot.key;
+    if (!key || state.reactionKeys.has(key)) return;
+    const reaction = snapshot.val() || {};
+    const timestamp = Number(reaction.timestamp || 0);
+    if (timestamp && timestamp < state.reactionCutoff) return;
+    state.reactionKeys.add(key);
+    const sender = reaction.sender?.toString() || "Player";
+    if (reaction.type === "voiceSticker" && reaction.audioAsset) {
+      showAudioSticker(reaction, sender);
+    } else if (reaction.emoji) {
+      showReaction(reaction.emoji, sender);
+    }
+  }));
   onDisconnect(roomRef(`players/${state.playerId}`)).update({ isOnline: false, lastSeen: serverTimestamp() });
 }
 async function updatePresence(online) {
@@ -390,11 +436,64 @@ async function sendMessage(message) {
   await set(push(roomRef("messages")), { sender, message: text, timestamp: serverTimestamp() });
 }
 async function sendReaction(emoji) {
-  await set(push(roomRef("reactions")), { emoji, sender: me()?.name?.trim() || "Player", timestamp: serverTimestamp() });
-  showReaction(emoji, me()?.name?.trim() || "Player");
+  const sender = me()?.name?.trim() || "Player";
+  const reactionRef = push(roomRef("reactions"));
+  state.reactionKeys.add(reactionRef.key);
+  await set(reactionRef, { emoji, sender, timestamp: serverTimestamp() });
+  showReaction(emoji, sender);
+}
+async function sendAudioSticker(sticker) {
+  if (!sticker || !state.roomCode) return;
+  const sender = me()?.name?.trim() || "Player";
+  const reactionRef = push(roomRef("reactions"));
+  state.reactionKeys.add(reactionRef.key);
+  const reaction = {
+    type: "voiceSticker",
+    emoji: sticker.emoji,
+    label: sticker.label,
+    imageAsset: sticker.image,
+    audioAsset: sticker.audio,
+    sender,
+    senderId: state.playerId,
+    timestamp: serverTimestamp()
+  };
+  try {
+    await set(reactionRef, reaction);
+    showAudioSticker(reaction, sender);
+  } catch (error) {
+    state.reactionKeys.delete(reactionRef.key);
+    notify("Could not send the audio sticker.", "error");
+  }
 }
 function showReaction(emoji, sender) {
   const bubble = document.createElement("div"); bubble.className = "reaction"; bubble.innerHTML = `<span class="reaction-emoji">${emoji}</span><small>${escapeHTML(sender)}</small>`; document.body.append(bubble); setTimeout(() => bubble.remove(), 2500);
+}
+function stickerUrl(source) {
+  if (!source) return "";
+  if (/^https?:\/\//i.test(source)) return source;
+  return new URL(source.replace(/^assets\//, ""), stickerCatalogUrl).href;
+}
+function stickerByAudio(source) {
+  const clean = String(source || "").split("/assets/").pop() || source;
+  return audioStickers.find((sticker) => sticker.audio === clean) || null;
+}
+function playAudioSticker(source, notifyOnBlock = false) {
+  if (!audioState.speaker || !source) return;
+  const audio = new Audio(stickerUrl(source));
+  audio.volume = 0.95;
+  audio.play().catch(() => { if (notifyOnBlock) notify("Tap the audio sticker's play button to hear it."); });
+}
+function showAudioSticker(reaction, sender) {
+  const sticker = stickerByAudio(reaction.audioAsset) || {};
+  const image = reaction.imageAsset || sticker.image;
+  const bubble = document.createElement("div");
+  bubble.className = "reaction audio-reaction";
+  bubble.innerHTML = `<div class="audio-reaction-card">${image ? `<img src="${escapeHTML(stickerUrl(image))}" alt="${escapeHTML(reaction.label || sticker.label || "Audio sticker")}">` : `<span class="reaction-emoji">${escapeHTML(reaction.emoji || "🎙️")}</span>`}<div class="audio-reaction-copy"><strong>${escapeHTML(reaction.label || sticker.label || "Audio sticker")}</strong><button type="button" class="audio-play">▶ Play sound</button></div></div><small>${escapeHTML(sender)}</small>`;
+  document.body.append(bubble);
+  const play = () => playAudioSticker(reaction.audioAsset, true);
+  bubble.querySelector(".audio-play")?.addEventListener("click", play);
+  playAudioSticker(reaction.audioAsset);
+  setTimeout(() => bubble.remove(), 5500);
 }
 function shareRoom() {
   const link = `${location.origin}${location.pathname.replace(/\/$/, "")}/${state.roomCode}`;
@@ -460,7 +559,12 @@ function bindEvents() {
   $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
   $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
 }
-function showEmojiPicker() { showModal(`<div class="modal-head"><div><h2>Send a reaction</h2><p class="helper">Tap an emoji to send it to everyone.</p></div><button class="icon-button" data-action="close-modal">×</button></div><div class="emoji-grid">${emojis.map((emoji) => `<button class="emoji-button" data-emoji="${emoji}">${emoji}</button>`).join("")}</div>`); document.querySelectorAll("[data-emoji]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendReaction(button.dataset.emoji); })); }
+function showEmojiPicker() {
+  showModal(`<div class="modal-head"><div><h2>Send a reaction</h2><p class="helper">Send an emoji or play an audio sticker for everyone.</p></div><button class="icon-button" data-action="close-modal">×</button></div><h3 class="picker-section-title">Emoji</h3><div class="emoji-grid">${emojis.map((emoji) => `<button class="emoji-button" data-emoji="${emoji}">${emoji}</button>`).join("")}</div><h3 class="picker-section-title">Audio stickers <span>🔊</span></h3><div class="sticker-grid">${audioStickers.map((sticker, index) => `<button class="sticker-button" data-sticker-index="${index}" title="Send ${escapeHTML(sticker.label)}"><img src="${escapeHTML(stickerUrl(sticker.image))}" alt=""><span>${escapeHTML(sticker.label)}</span><b>▶</b></button>`).join("")}</div>`);
+  $(".modal [data-action=close-modal]")?.addEventListener("click", closeModal);
+  document.querySelectorAll("[data-emoji]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendReaction(button.dataset.emoji); }));
+  document.querySelectorAll("[data-sticker-index]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendAudioSticker(audioStickers[Number(button.dataset.stickerIndex)]); }));
+}
 
 window.addEventListener("beforeunload", () => updatePresence(false));
 window.addEventListener("online", () => state.roomCode && updatePresence(true));
