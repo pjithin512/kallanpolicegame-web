@@ -230,12 +230,37 @@ async function joinRoom(roomCode) {
   finally { state.busy = false; }
 }
 
+async function fetchDatabaseValue(path, query = "") {
+  const response = await fetch(`${firebaseConfig.databaseURL}/${path}.json${query}`, { cache: "no-store" });
+  if (!response.ok) throw new Error(`Firebase request failed (${response.status}).`);
+  return response.json();
+}
+
+async function loadPublicRandomRooms() {
+  const shallowRooms = await fetchDatabaseValue("rooms", "?shallow=true");
+  const roomCodes = Object.keys(shallowRooms || {})
+    .filter((code) => code.startsWith("room_"))
+    .sort((first, second) => Number(second.slice(5)) - Number(first.slice(5)));
+  const publicFlags = await Promise.all(roomCodes.map(async (code) => [code, await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}/isPublic`)]));
+  const publicCodes = publicFlags.filter(([, isPublic]) => isPublic === true).map(([code]) => code);
+  return Promise.all(publicCodes.map(async (code) => {
+    const roomPath = `rooms/${encodeURIComponent(code)}`;
+    const [gameStarted, startingGame, createdAt, players, quitPlayer] = await Promise.all([
+      fetchDatabaseValue(`${roomPath}/gameStarted`),
+      fetchDatabaseValue(`${roomPath}/startingGame`),
+      fetchDatabaseValue(`${roomPath}/createdAt`),
+      fetchDatabaseValue(`${roomPath}/players`),
+      fetchDatabaseValue(`${roomPath}/quitPlayers/${encodeURIComponent(state.playerId)}`)
+    ]);
+    return [code, { isPublic: true, gameStarted, startingGame, createdAt, players: players || {}, quitPlayers: quitPlayer ? { [state.playerId]: quitPlayer } : {} }];
+  }));
+}
+
 async function joinRandomRoom() {
   if (state.busy) return;
   state.busy = true;
   try {
-    const snapshot = await get(ref(db, "rooms"));
-    const rooms = snapshot.val() || {};
+    const rooms = Object.fromEntries(await loadPublicRandomRooms());
     const candidates = Object.entries(rooms).filter(([, room]) => {
       const players = Object.values(room?.players || {});
       const realUsers = players.filter((player) => player?.playerType !== "Bot").length;
