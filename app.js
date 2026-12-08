@@ -86,6 +86,10 @@ function shuffled(items) {
   }
   return values;
 }
+function roundRoles(playerCount) {
+  const otherRoles = roles.filter((role) => role !== "Police" && role !== "Thief");
+  return shuffled(["Police", "Thief", ...otherRoles]).slice(0, playerCount);
+}
 function notify(message, type = "") {
   const region = $("#toast-region");
   const toast = document.createElement("div");
@@ -443,9 +447,10 @@ async function startGame() {
   if (players.length < 3) return notify("At least 3 players are required to start.", "error");
   if (!players.every((player) => player.isReady)) return notify("Everyone must be ready first.", "error");
   await set(roomRef("startingGame"), true);
-  const shuffled = [...players].sort(() => Math.random() - .5);
+  const shuffledPlayers = shuffled(players);
+  const assignedRoles = roundRoles(shuffledPlayers.length);
   const updates = { gameStarted: true, startingGame: false, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
-  shuffled.forEach((player, index) => { updates[`players/${player.id}/role`] = roles[index % roles.length]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
+  shuffledPlayers.forEach((player, index) => { updates[`players/${player.id}/role`] = assignedRoles[index]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
   await update(roomRef(), updates);
 }
 async function restartGame() {
@@ -476,8 +481,7 @@ async function reshuffleRoles() {
     await update(roomRef(), { isShuffling: false });
     return;
   }
-  const rolePool = shuffled(roles);
-  while (rolePool.length < players.length) rolePool.push(...shuffled(roles));
+  const rolePool = roundRoles(players.length);
   const updates = { result: null, isShuffling: false, guessTimedOut: false, roundStartedAt: serverTimestamp() };
   shuffled(players).forEach((player, index) => { updates[`players/${player.id}/role`] = rolePool[index]; });
   await update(roomRef(), updates);
