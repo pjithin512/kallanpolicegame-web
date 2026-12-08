@@ -236,13 +236,11 @@ async function joinRandomRoom() {
   try {
     const snapshot = await get(ref(db, "rooms"));
     const rooms = snapshot.val() || {};
-    const currentTime = now();
     const candidates = Object.entries(rooms).filter(([, room]) => {
       const players = Object.values(room?.players || {});
-      const createdAt = Number(room?.createdAt || currentTime);
       const realUsers = players.filter((player) => player?.playerType !== "Bot").length;
       const hasBots = players.some((player) => player?.playerType === "Bot");
-      return room?.isPublic === true && !room?.gameStarted && !room?.startingGame && realUsers < 10 && (players.length < 10 || hasBots) && currentTime - createdAt <= 5 * 60 * 1000 && !room?.quitPlayers?.[state.playerId];
+      return room?.isPublic === true && room?.gameStarted !== true && room?.startingGame !== true && realUsers < 10 && (players.length < 10 || hasBots) && !room?.quitPlayers?.[state.playerId];
     }).sort(([, firstRoom], [, secondRoom]) => {
       const firstPlayers = Object.values(firstRoom?.players || {});
       const secondPlayers = Object.values(secondRoom?.players || {});
