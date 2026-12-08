@@ -36,7 +36,7 @@ const roleMalayalam = { Police: "പോലീസ്", Thief: "കള്ളൻ", 
 const botNames = ["Arjun", "Meera", "Ravi", "Ananya", "Vikram", "Diya", "Kiran", "Nikhil", "Isha", "Aarav", "Aadhya", "Kabir", "Tara", "Rohan", "Neha", "Aditya", "Priya", "Varun", "Ishita", "Manav", "Sana", "Rahul", "Kavya", "Dev"];
 const emojis = ["😍", "😂", "🔥", "👍", "❤️", "👏", "🎉", "😎", "😢", "🤔", "🥳", "🤯", "👀", "🙌", "💯", "💔", "🎯", "😡", "😭", "😆", "🤗", "😲", "🤩", "🙈", "🤪", "😴", "👻", "🌟", "👋", "🤝"];
 const stickerCatalogUrl = "https://raw.githubusercontent.com/pjithin512/police_theif_game_assets/main/assets/";
-const audioStickers = [
+const fallbackAudioStickers = [
   ["🕵️‍♂️", "CBI", "stickers/cbi.png", "movie_dialogues/cbi.mp3"],
   ["👴", "Anjooran", "stickers/anjooran.png", "movie_dialogues/anjooran.mp3"],
   ["🤥", "Cheating", "stickers/cheating.png", "movie_dialogues/cheating.mp3"],
@@ -66,6 +66,8 @@ const audioStickers = [
   ["🎙️", "Leelakrishna", "stickers/malayalam_dialog_13.png", "movie_dialogues/malayalam_dialog_13.mp3"],
   ["🎙️", "Srank", "stickers/malayalam_dialog_11.png", "movie_dialogues/malayalam_dialog_11.mp3"]
 ].map(([emoji, label, image, audio]) => ({ emoji, label, image, audio }));
+let audioStickers = fallbackAudioStickers;
+let stickerCatalogPromise;
 
 function roomRef(path = "") { return ref(db, `rooms/${state.roomCode}${path ? `/${path}` : ""}`); }
 function playerList() { return Object.values(state.players || {}); }
@@ -79,6 +81,24 @@ function notify(message, type = "") {
   toast.innerHTML = `<span>${type === "error" ? "⚠️" : type === "success" ? "✓" : "💬"}</span><span>${escapeHTML(message)}</span>`;
   region.append(toast);
   setTimeout(() => toast.remove(), 4200);
+}
+async function loadAudioStickerCatalog() {
+  if (!stickerCatalogPromise) {
+    stickerCatalogPromise = fetch(`${stickerCatalogUrl}sticker_catalog.json`, { cache: "no-store" })
+      .then((response) => response.ok ? response.json() : Promise.reject(new Error("Sticker catalog unavailable")))
+      .then((catalog) => {
+        const remoteStickers = Array.isArray(catalog) ? catalog.map((item) => ({
+          emoji: item.emoji?.toString() || "🎙️",
+          label: item.label?.toString() || "Audio sticker",
+          image: item.image?.toString() || "",
+          audio: item.audio?.toString() || ""
+        })).filter((sticker) => sticker.audio) : [];
+        if (remoteStickers.length) audioStickers = remoteStickers;
+        return audioStickers;
+      })
+      .catch(() => audioStickers);
+  }
+  return stickerCatalogPromise;
 }
 function setTheme(theme) {
   state.theme = theme;
@@ -559,7 +579,8 @@ function bindEvents() {
   $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
   $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
 }
-function showEmojiPicker() {
+async function showEmojiPicker() {
+  await loadAudioStickerCatalog();
   showModal(`<div class="modal-head"><div><h2>Send a reaction</h2><p class="helper">Send an emoji or play an audio sticker for everyone.</p></div><button class="icon-button" data-action="close-modal">×</button></div><h3 class="picker-section-title">Emoji</h3><div class="emoji-grid">${emojis.map((emoji) => `<button class="emoji-button" data-emoji="${emoji}">${emoji}</button>`).join("")}</div><h3 class="picker-section-title">Audio stickers <span>🔊</span></h3><div class="sticker-grid">${audioStickers.map((sticker, index) => `<button class="sticker-button" data-sticker-index="${index}" title="Send ${escapeHTML(sticker.label)}"><img src="${escapeHTML(stickerUrl(sticker.image))}" alt=""><span>${escapeHTML(sticker.label)}</span><b>▶</b></button>`).join("")}</div>`);
   $(".modal [data-action=close-modal]")?.addEventListener("click", closeModal);
   document.querySelectorAll("[data-emoji]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendReaction(button.dataset.emoji); }));
