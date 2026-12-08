@@ -26,7 +26,7 @@ const state = {
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
-  timer: 60, timerInterval: null, roundStartedAt: null, busy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
+  timer: 60, timerInterval: null, roundStartedAt: null, busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
 };
 const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
@@ -369,8 +369,8 @@ async function loadPublicRandomRooms() {
 }
 
 async function joinRandomRoom() {
-  if (state.busy) return;
-  state.busy = true;
+  if (state.busy || state.randomBusy) return;
+  state.busy = true; state.randomBusy = true; render();
   try {
     const rooms = Object.fromEntries(await loadPublicRandomRooms());
     const candidates = Object.entries(rooms).filter(([, room]) => {
@@ -397,7 +397,7 @@ async function joinRandomRoom() {
     localStorage.setItem("lastRoom", roomCode);
     await enterRoom(roomCode);
   } catch (error) { notify(error.message || "Could not join a room. Please try again.", "error"); }
-  finally { state.busy = false; }
+  finally { state.busy = false; state.randomBusy = false; if (state.view === "home") render(); }
 }
 
 async function enterRoom(code) {
@@ -660,7 +660,7 @@ function homeView() {
     <section class="entry-card"><h1>Ready to play?</h1><p class="helper">Join friends with a room code or start a new game.</p><div class="stack">
       <label class="field"><span class="field-icon">${materialIcon("vpn_key")}</span><input id="room-code" maxlength="8" placeholder="ROOM1234" aria-label="Room code" autocomplete="off"></label>
       <button class="button primary" data-action="join">${materialIcon("login")} <span>Join room</span></button><button class="button outline" data-action="create">${materialIcon("add_circle")} <span>Create a new room</span></button>
-      <div class="divider">OR</div><button class="button coral" data-action="random">${materialIcon("shuffle")} <span>Join a random room</span></button>
+      <div class="divider">OR</div><button class="button coral" data-action="random" ${state.randomBusy ? "disabled aria-busy=\"true\"" : ""}>${state.randomBusy ? '<span class="spinner" aria-hidden="true"></span><span>Finding a room...</span>' : `${materialIcon("shuffle")} <span>Join a random room</span>`}</button>
     </div></section><button class="tutorial" data-action="tutorial">${materialIcon("play_circle")}&nbsp; How to play · എങ്ങനെ കളിക്കാം?</button>
   </div></main>`;
 }
