@@ -33,6 +33,7 @@ localStorage.setItem("playerId", state.playerId);
 
 const roles = ["Police", "Thief", "King", "Minister", "Queen", "Soldier", "Villager", "Hunter", "Prince", "Princess"];
 const roleMalayalam = { Police: "പോലീസ്", Thief: "കള്ളൻ", King: "രാജാവ്", Minister: "മന്ത്രി", Queen: "രാജ്ഞി", Soldier: "സൈനികൻ", Villager: "ഗ്രാമവാസി", Hunter: "വേട്ടക്കാരൻ", Prince: "രാജകുമാരൻ", Princess: "രാജകുമാരി" };
+const botNames = ["Arjun", "Meera", "Ravi", "Ananya", "Vikram", "Diya", "Kiran", "Nikhil", "Isha", "Aarav", "Aadhya", "Kabir", "Tara", "Rohan", "Neha", "Aditya", "Priya", "Varun", "Ishita", "Manav", "Sana", "Rahul", "Kavya", "Dev"];
 const emojis = ["😍", "😂", "🔥", "👍", "❤️", "👏", "🎉", "😎", "😢", "🤔", "🥳", "🤯", "👀", "🙌", "💯", "💔", "🎯", "😡", "😭", "😆", "🤗", "😲", "🤩", "🙈", "🤪", "😴", "👻", "🌟", "👋", "🤝"];
 
 function roomRef(path = "") { return ref(db, `rooms/${state.roomCode}${path ? `/${path}` : ""}`); }
@@ -175,6 +176,37 @@ async function createRoom() {
 function playerRecord(timestamp = now(), name = localStorage.getItem("playerName") || "") {
   return { id: state.playerId, name, role: "", playerType: "", score: 0, isReady: false, isOnline: true, lastSeen: timestamp, joinedAt: timestamp };
 }
+function botRecord(id, name, timestamp) {
+  return { id, name, role: "", playerType: "Bot", score: 0, isReady: true, isOnline: true, lastSeen: timestamp, joinedAt: timestamp };
+}
+function botNamesForRoom(roomCode) {
+  let seed = 2166136261;
+  for (const character of roomCode) seed = ((seed ^ character.charCodeAt(0)) * 16777619) & 0x7fffffff;
+  return [...botNames].sort(() => { seed = (seed * 1664525 + 1013904223) & 0x7fffffff; return (seed % 3) - 1; }).slice(0, 9);
+}
+async function registerPlayerInRoom(code) {
+  const result = await runTransaction(ref(db, `rooms/${code}`), (currentRoom) => {
+    if (!currentRoom || typeof currentRoom !== "object") return;
+    const room = { ...currentRoom };
+    const players = { ...(currentRoom.players || {}) };
+    if (room.gameStarted === true || room.startingGame === true) return;
+    if (players[state.playerId]) {
+      players[state.playerId] = { ...players[state.playerId], id: state.playerId, isOnline: true, lastSeen: now() };
+      room.players = players;
+      return room;
+    }
+    if (Object.keys(players).length >= 10) {
+      const botId = Object.keys(players).find((id) => players[id]?.playerType === "Bot");
+      if (!botId) return;
+      delete players[botId];
+    }
+    if (Object.keys(players).length >= 10) return;
+    players[state.playerId] = playerRecord();
+    room.players = players;
+    return room;
+  });
+  return result.committed;
+}
 
 async function joinRoom(roomCode) {
   const code = roomCode.trim().toUpperCase();
@@ -190,7 +222,7 @@ async function joinRoom(roomCode) {
     if (!players[state.playerId] && room.gameStarted) throw new Error("Game already started. Cannot join.");
     const realUsers = Object.values(players).filter((player) => player?.playerType !== "Bot").length;
     if (!players[state.playerId] && realUsers >= 10) throw new Error("Room is full. Maximum 10 real users allowed.");
-    if (!players[state.playerId]) await update(ref(db, `rooms/${code}/players/${state.playerId}`), playerRecord());
+    if (!await registerPlayerInRoom(code)) throw new Error("This room is full or the game has already started.");
     localStorage.setItem("lastRoom", code);
     await enterRoom(code);
   } catch (error) { notify(error.message || "Could not join this room.", "error"); }
@@ -203,13 +235,31 @@ async function joinRandomRoom() {
   try {
     const snapshot = await get(ref(db, "rooms"));
     const rooms = snapshot.val() || {};
-    const available = Object.entries(rooms).find(([, room]) => {
+    const currentTime = now();
+    const candidates = Object.entries(rooms).filter(([, room]) => {
       const players = Object.values(room?.players || {});
-      return !room?.gameStarted && !room?.startingGame && players.filter((p) => p?.playerType !== "Bot").length < 10;
+      const createdAt = Number(room?.createdAt || currentTime);
+      const realUsers = players.filter((player) => player?.playerType !== "Bot").length;
+      const hasBots = players.some((player) => player?.playerType === "Bot");
+      return room?.isPublic === true && !room?.gameStarted && !room?.startingGame && realUsers < 10 && (players.length < 10 || hasBots) && currentTime - createdAt <= 5 * 60 * 1000 && !room?.quitPlayers?.[state.playerId];
     });
-    if (!available) throw new Error("No open rooms found right now. Create one instead.");
-    state.busy = false;
-    await joinRoom(available[0]);
+    for (const [code] of candidates) {
+      if (await registerPlayerInRoom(code)) {
+        localStorage.setItem("lastRoom", code);
+        await enterRoom(code);
+        return;
+      }
+    }
+    const roomCode = `room_${Date.now()}`;
+    const timestamp = now();
+    const players = { [state.playerId]: playerRecord(timestamp) };
+    botNamesForRoom(roomCode).forEach((name, index) => {
+      const id = `bot_${timestamp}_${index}`;
+      players[id] = botRecord(id, name, timestamp);
+    });
+    await set(ref(db, `rooms/${roomCode}`), { isPublic: true, gameStarted: false, startingGame: false, host: state.playerId, maxScore: 2000, players, createdAt: timestamp, createdReadable: new Date(timestamp).toISOString() });
+    localStorage.setItem("lastRoom", roomCode);
+    await enterRoom(roomCode);
   } catch (error) { notify(error.message || "Could not find a room.", "error"); }
   finally { state.busy = false; }
 }
