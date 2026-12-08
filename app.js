@@ -449,7 +449,12 @@ function bindEvents() {
     if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return notify("Browser audio output follows your device speaker settings.");
   }));
   document.querySelectorAll("[data-theme]").forEach((button) => button.addEventListener("click", () => { setTheme(button.dataset.theme); closeModal(); }));
-  $("#room-code")?.addEventListener("input", (event) => { event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""); });
+  $("#room-code")?.addEventListener("input", (event) => {
+    const rawCode = event.target.value;
+    event.target.value = rawCode.toLowerCase().startsWith("room_")
+      ? `room_${rawCode.slice(5).replace(/\D/g, "")}`
+      : rawCode.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  });
   $("#room-code")?.addEventListener("keydown", (event) => { if (event.key === "Enter") joinRoom(event.target.value); });
   $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
   $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
