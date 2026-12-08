@@ -1,7 +1,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import {
   getDatabase, ref, get, set, update, remove, push, onValue,
-  onDisconnect, serverTimestamp, runTransaction
+  onDisconnect, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js";
 
 const firebaseConfig = {
@@ -184,28 +184,30 @@ function botNamesForRoom(roomCode) {
   for (const character of roomCode) seed = ((seed ^ character.charCodeAt(0)) * 16777619) & 0x7fffffff;
   return [...botNames].sort(() => { seed = (seed * 1664525 + 1013904223) & 0x7fffffff; return (seed % 3) - 1; }).slice(0, 9);
 }
-async function registerPlayerInRoom(code) {
-  const result = await runTransaction(ref(db, `rooms/${code}`), (currentRoom) => {
-    if (!currentRoom || typeof currentRoom !== "object") return;
-    const room = { ...currentRoom };
-    const players = { ...(currentRoom.players || {}) };
-    if (room.gameStarted === true || room.startingGame === true) return;
-    if (players[state.playerId]) {
-      players[state.playerId] = { ...players[state.playerId], id: state.playerId, isOnline: true, lastSeen: now() };
-      room.players = players;
-      return room;
-    }
+async function registerPlayerInRoom(code, knownRoom = null) {
+  const room = knownRoom || await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}`);
+  if (!room || typeof room !== "object" || room.gameStarted === true || room.startingGame === true) return false;
+  const players = { ...(room.players || {}) };
+  const updates = {};
+  if (players[state.playerId]) {
+    updates[state.playerId] = { ...players[state.playerId], id: state.playerId, isOnline: true, lastSeen: now() };
+  } else {
     if (Object.keys(players).length >= 10) {
       const botId = Object.keys(players).find((id) => players[id]?.playerType === "Bot");
-      if (!botId) return;
-      delete players[botId];
+      if (!botId) return false;
+      updates[botId] = null;
     }
-    if (Object.keys(players).length >= 10) return;
-    players[state.playerId] = playerRecord();
-    room.players = players;
-    return room;
+    if (Object.keys(players).length >= 10 && !Object.keys(updates).some((id) => updates[id] === null)) return false;
+    updates[state.playerId] = playerRecord();
+  }
+  const response = await fetch(`${firebaseConfig.databaseURL}/rooms/${encodeURIComponent(code)}/players.json`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates),
   });
-  return result.committed;
+  if (!response.ok) return false;
+  const joinedPlayer = await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}/players/${encodeURIComponent(state.playerId)}`);
+  return !!joinedPlayer;
 }
 
 async function joinRoom(roomCode) {
@@ -215,15 +217,14 @@ async function joinRoom(roomCode) {
   if (state.busy) return;
   state.busy = true;
   try {
-    const snapshot = await get(ref(db, `rooms/${code}`));
-    if (!snapshot.exists()) throw new Error("Room does not exist.");
-    const room = snapshot.val() || {};
+    const room = await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}`);
+    if (!room) throw new Error("Room does not exist.");
     const players = room.players || {};
     if (room.quitPlayers?.[state.playerId]) throw new Error("You have quit this room. You cannot rejoin.");
     if (!players[state.playerId] && room.gameStarted) throw new Error("Game already started. Cannot join.");
     const realUsers = Object.values(players).filter((player) => player?.playerType !== "Bot").length;
     if (!players[state.playerId] && realUsers >= 10) throw new Error("Room is full. Maximum 10 real users allowed.");
-    if (!await registerPlayerInRoom(code)) throw new Error("This room is full or the game has already started.");
+    if (!await registerPlayerInRoom(code, room)) throw new Error("This room is full or the game has already started.");
     localStorage.setItem("lastRoom", code);
     await enterRoom(code);
   } catch (error) { notify(error.message || "Could not join this room.", "error"); }
@@ -267,8 +268,8 @@ async function joinRandomRoom() {
       const hasBots = players.some((player) => player?.playerType === "Bot");
       return room?.isPublic === true && room?.gameStarted !== true && room?.startingGame !== true && realUsers < 10 && (players.length < 10 || hasBots) && !room?.quitPlayers?.[state.playerId];
     }).sort(([, firstRoom], [, secondRoom]) => Number(secondRoom?.createdAt || 0) - Number(firstRoom?.createdAt || 0));
-    for (const [code] of candidates) {
-      if (await registerPlayerInRoom(code)) {
+    for (const [code, room] of candidates) {
+      if (await registerPlayerInRoom(code, room)) {
         localStorage.setItem("lastRoom", code);
         await enterRoom(code);
         return;
