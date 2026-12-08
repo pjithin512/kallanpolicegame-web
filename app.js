@@ -28,7 +28,7 @@ const state = {
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [],
   timer: 60, timerInterval: null, roundStartedAt: null, busy: false, reactionCutoff: 0, reactionKeys: new Set()
 };
-const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
+const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
 
 function materialIcon(name, className = "") {
@@ -149,65 +149,96 @@ async function initAudio() {
     render();
     return;
   }
+  if (!window.isSecureContext) return notify("Microphone access requires the HTTPS version of this website.", "error");
   if (!navigator.mediaDevices?.getUserMedia) return notify("This browser does not support microphone access.", "error");
   try {
-    audioState.stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    audioState.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
     audioState.initialized = true; audioState.mic = true;
     audioState.stream.getAudioTracks().forEach((track) => { track.enabled = true; });
     const usersRef = ref(db, `rooms/${state.roomCode}/users/${audioState.id}`);
     await set(usersRef, true);
     onDisconnect(usersRef).remove();
     const peersRef = ref(db, `rooms/${state.roomCode}/users`);
-    const signalRef = ref(db, `rooms/${state.roomCode}/signals/${audioState.id}`);
     audioState.subscriptions.push(onValue(peersRef, (snapshot) => {
-      Object.keys(snapshot.val() || {}).filter((peerId) => peerId !== audioState.id).forEach((peerId) => {
-        ensurePeer(peerId, audioState.id < peerId);
+      const peerIds = new Set(Object.keys(snapshot.val() || {}).filter((peerId) => peerId !== audioState.id));
+      peerIds.forEach((peerId) => {
+        ensurePeer(peerId, audioState.id < peerId).catch(() => {});
       });
+      audioState.peers.forEach((peer, peerId) => { if (!peerIds.has(peerId)) removePeer(peerId); });
     }));
-    audioState.subscriptions.push(onValue(signalRef, async (snapshot) => {
-      for (const peerSnapshot of snapshot.children) {
-        const peerId = peerSnapshot.key;
-        for (const signalSnapshot of peerSnapshot.children) {
-          const signalKey = `${peerId}/${signalSnapshot.key}`;
-          if (!audioState.seenSignals.has(signalKey)) {
-            audioState.seenSignals.add(signalKey);
-            await handleSignal(peerId, signalSnapshot.val());
-          }
-        }
-      }
+    const signalRoot = ref(db, `rooms/${state.roomCode}/signals/${audioState.id}`);
+    audioState.subscriptions.push(onChildAdded(signalRoot, (peerSnapshot) => {
+      const peerId = peerSnapshot.key;
+      if (!peerId) return;
+      const peerSignals = ref(db, `rooms/${state.roomCode}/signals/${audioState.id}/${peerId}`);
+      audioState.subscriptions.push(onChildAdded(peerSignals, (signalSnapshot) => {
+        const signalKey = `${peerId}/${signalSnapshot.key}`;
+        if (audioState.seenSignals.has(signalKey)) return;
+        audioState.seenSignals.add(signalKey);
+        handleSignal(peerId, signalSnapshot.val()).catch(() => {});
+      }));
     }));
     notify("Microphone connected. You joined room audio.", "success");
     render();
-  } catch (error) { notify(error.name === "NotAllowedError" ? "Microphone permission was denied." : "Could not start room audio.", "error"); }
+  } catch (error) {
+    stopAudio();
+    const message = error.name === "NotAllowedError" || error.name === "SecurityError" ? "Microphone permission was denied. Allow microphone access and try again." : error.name === "NotFoundError" ? "No microphone was found on this device." : "Could not start room audio. Try again.";
+    notify(message, "error");
+  }
 }
 async function ensurePeer(peerId, shouldOffer = false) {
   if (audioState.peers.has(peerId) || !audioState.stream) return audioState.peers.get(peerId);
   const peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
   audioState.peers.set(peerId, peer);
+  audioState.pendingCandidates.set(peerId, []);
+  audioState.makingOffers.set(peerId, false);
   audioState.stream.getTracks().forEach((track) => peer.addTrack(track, audioState.stream));
-  peer.onicecandidate = (event) => { if (event.candidate) set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "candidate", candidate: event.candidate.toJSON() }); };
+  peer.onicecandidate = (event) => { if (event.candidate) set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "candidate", candidate: event.candidate.toJSON() }).catch(() => {}); };
   peer.ontrack = (event) => {
     let audio = document.querySelector(`audio[data-peer-audio="${peerId}"]`);
-    if (!audio) { audio = document.createElement("audio"); audio.dataset.peerAudio = peerId; audio.autoplay = true; document.body.append(audio); }
+    if (!audio) { audio = document.createElement("audio"); audio.dataset.peerAudio = peerId; audio.autoplay = true; audio.playsInline = true; document.body.append(audio); }
     audio.srcObject = event.streams[0]; audio.muted = !audioState.speaker;
+    if (audioState.speaker) audio.play().catch(() => {});
   };
-  peer.onconnectionstatechange = () => { if (["failed", "closed", "disconnected"].includes(peer.connectionState)) { peer.close(); audioState.peers.delete(peerId); document.querySelector(`audio[data-peer-audio="${peerId}"]`)?.remove(); } };
+  peer.onconnectionstatechange = () => { if (["failed", "closed"].includes(peer.connectionState)) removePeer(peerId); };
   if (shouldOffer) {
-    const offer = await peer.createOffer(); await peer.setLocalDescription(offer);
-    await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "offer", sdp: offer.sdp });
+    audioState.makingOffers.set(peerId, true);
+    try {
+      const offer = await peer.createOffer(); await peer.setLocalDescription(offer);
+      await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "offer", sdp: offer.sdp });
+    } finally { audioState.makingOffers.set(peerId, false); }
   }
   return peer;
+}
+function removePeer(peerId) {
+  const peer = audioState.peers.get(peerId);
+  peer?.close();
+  audioState.peers.delete(peerId); audioState.pendingCandidates.delete(peerId); audioState.makingOffers.delete(peerId);
+  document.querySelector(`audio[data-peer-audio="${peerId}"]`)?.remove();
+}
+async function flushCandidates(peerId, peer) {
+  const candidates = audioState.pendingCandidates.get(peerId) || [];
+  audioState.pendingCandidates.set(peerId, []);
+  for (const candidate of candidates) {
+    try { await peer.addIceCandidate(candidate); } catch (_) {}
+  }
 }
 async function handleSignal(peerId, signal) {
   const peer = await ensurePeer(peerId, false); if (!peer || !signal) return;
   if (signal.type === "offer") {
+    const polite = audioState.id > peerId;
+    const offerCollision = audioState.makingOffers.get(peerId) || peer.signalingState !== "stable";
+    if (!polite && offerCollision) return;
+    if (offerCollision && polite && peer.signalingState !== "stable") await peer.setLocalDescription({ type: "rollback" });
     await peer.setRemoteDescription({ type: "offer", sdp: signal.sdp });
+    await flushCandidates(peerId, peer);
     const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
     await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "answer", sdp: answer.sdp });
   } else if (signal.type === "answer" && peer.signalingState !== "stable") {
     await peer.setRemoteDescription({ type: "answer", sdp: signal.sdp });
+    await flushCandidates(peerId, peer);
   } else if (signal.type === "candidate" && signal.candidate) {
-    try { await peer.addIceCandidate(signal.candidate); } catch (_) {}
+    if (peer.remoteDescription) { try { await peer.addIceCandidate(signal.candidate); } catch (_) {} } else audioState.pendingCandidates.get(peerId)?.push(signal.candidate);
   }
 }
 function stopAudio() {
@@ -215,9 +246,10 @@ function stopAudio() {
   audioState.peers.forEach((peer) => peer.close()); audioState.peers.clear(); audioState.stream?.getTracks().forEach((track) => track.stop());
   document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => audio.remove());
   if (state.roomCode && audioState.initialized) remove(ref(db, `rooms/${state.roomCode}/users/${audioState.id}`)).catch(() => {});
-  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.seenSignals.clear();
+  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.seenSignals.clear(); audioState.pendingCandidates.clear(); audioState.makingOffers.clear();
 }
-function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
+function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; if (audioState.speaker) audio.play().catch(() => {}); }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
+function enableSound() { audioState.speaker = true; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = false; audio.play().catch(() => {}); }); notify("Room audio on.", "success"); render(); }
 
 async function createRoom() {
   if (state.busy) return;
@@ -543,8 +575,8 @@ async function sendAudioSticker(sticker) {
     timestamp: serverTimestamp()
   };
   try {
-    await set(reactionRef, reaction);
     showAudioSticker(reaction, sender);
+    await set(reactionRef, reaction);
   } catch (error) {
     state.reactionKeys.delete(reactionRef.key);
     notify("Could not send the audio sticker.", "error");
@@ -565,6 +597,8 @@ function stickerByAudio(source) {
 function playAudioSticker(source, notifyOnBlock = false) {
   if (!audioState.speaker || !source) return;
   const audio = new Audio(stickerUrl(source));
+  audio.preload = "auto";
+  audio.setAttribute("playsinline", "");
   audio.volume = 0.95;
   audio.play().catch(() => { if (notifyOnBlock) notify("Tap the audio sticker's play button to hear it."); });
 }
@@ -637,7 +671,7 @@ function bindEvents() {
     if (action === "tutorial") return window.open("https://www.youtube.com/watch?v=QovcaTYNLlE", "_blank", "noopener"); if (action === "ready") return markReady(); if (action === "start") return startGame(); if (action === "remove-player") return removePlayer(element.dataset.playerId);
     if (action === "share") return shareRoom(); if (action === "leave") return leaveRoom(); if (action === "scoreboard") { state.scoreboardOpen = !state.scoreboardOpen; return render(); }
     if (action === "guess") return guess(element.dataset.playerId); if (action === "reshuffle") return manualReshuffle(); if (action === "end-game") return endGame(); if (action === "restart") return restartGame(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
-    if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return notify("Browser audio output follows your device speaker settings.");
+    if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return enableSound();
   }));
   document.querySelectorAll("[data-theme]").forEach((button) => button.addEventListener("click", () => { setTheme(button.dataset.theme); closeModal(); }));
   $("#room-code")?.addEventListener("input", (event) => {
