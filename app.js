@@ -25,7 +25,7 @@ const state = {
   view: "home", roomCode: "", playerId: localStorage.getItem("playerId") || randomId(),
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
-  scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [],
+  scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
   timer: 60, timerInterval: null, roundStartedAt: null, busy: false, reactionCutoff: 0, reactionKeys: new Set()
 };
 const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
@@ -90,10 +90,22 @@ function roundRoles(playerCount) {
   const otherRoles = roles.filter((role) => role !== "Police" && role !== "Thief");
   return shuffled(["Police", "Thief", ...otherRoles]).slice(0, playerCount);
 }
+function toastRegion() {
+  let region = $("#toast-region");
+  if (!region) {
+    region = document.createElement("div");
+    region.id = "toast-region";
+    region.className = "toast-region";
+    region.setAttribute("aria-live", "polite");
+    document.body.append(region);
+  }
+  return region;
+}
 function notify(message, type = "") {
-  const region = $("#toast-region");
+  const region = toastRegion();
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
+  toast.setAttribute("role", type === "error" ? "alert" : "status");
   toast.innerHTML = `<span>${type === "error" ? "⚠️" : type === "success" ? "✓" : "💬"}</span><span>${escapeHTML(message)}</span>`;
   region.append(toast);
   setTimeout(() => toast.remove(), 4200);
@@ -390,7 +402,7 @@ async function joinRandomRoom() {
 
 async function enterRoom(code) {
   closeSubscriptions();
-  state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null;
+  state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null; state.messageKeys = new Set(); state.messagesReady = false;
   state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
@@ -416,7 +428,15 @@ function subscribeToRoom() {
     if (!state.gameStarted || state.isShuffling) clearInterval(state.timerInterval);
     render();
   }));
-  state.unsubscribers.push(onValue(roomRef("messages"), (snapshot) => { state.messages = snapshot.val() || {}; render(); }));
+  state.unsubscribers.push(onValue(roomRef("messages"), (snapshot) => {
+    const nextMessages = snapshot.val() || {};
+    const newMessages = state.messagesReady ? Object.entries(nextMessages).filter(([key]) => !state.messageKeys.has(key)).map(([, message]) => message) : [];
+    state.messages = nextMessages;
+    state.messageKeys = new Set(Object.keys(nextMessages));
+    state.messagesReady = true;
+    if (!state.chatOpen) newMessages.filter((message) => message.senderId !== state.playerId).slice(-3).forEach((message) => notify(`${message.sender || "Player"}: ${message.message || "New message"}`, "success"));
+    render();
+  }));
   state.unsubscribers.push(onChildAdded(roomRef("reactions"), (snapshot) => {
     const key = snapshot.key;
     if (!key || state.reactionKeys.has(key)) return;
@@ -550,7 +570,8 @@ async function leaveRoom(ask = true) {
 async function sendMessage(message) {
   const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
   const sender = me()?.name?.trim() || "Unnamed player";
-  await set(push(roomRef("messages")), { sender, message: text, timestamp: serverTimestamp() });
+  await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
+  notify("Message sent.", "success");
 }
 async function sendReaction(emoji) {
   const sender = me()?.name?.trim() || "Player";
