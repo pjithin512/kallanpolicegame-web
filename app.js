@@ -1,0 +1,400 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
+import {
+  getDatabase, ref, get, set, update, remove, push, onValue,
+  onDisconnect, serverTimestamp, runTransaction
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDaP0V6eLcwiSKjyeyfiA7UZV1vWrVAYDE",
+  authDomain: "secretrolegame.firebaseapp.com",
+  databaseURL: "https://secretrolegame-default-rtdb.firebaseio.com",
+  projectId: "secretrolegame",
+  storageBucket: "secretrolegame.firebasestorage.app",
+  messagingSenderId: "1078878956717",
+  appId: "1:1078878956717:web:b06a187afb72e5a805aa24"
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+const $ = (selector, parent = document) => parent.querySelector(selector);
+const escapeHTML = (value = "") => String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
+const now = () => Date.now();
+const randomId = () => (crypto.randomUUID ? crypto.randomUUID() : `web_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+
+const state = {
+  view: "home", roomCode: "", playerId: localStorage.getItem("playerId") || randomId(),
+  players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
+  isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
+  scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [],
+  timer: 60, timerInterval: null, busy: false
+};
+const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
+localStorage.setItem("playerId", state.playerId);
+
+const roles = ["Police", "Thief", "King", "Minister", "Queen", "Soldier", "Villager", "Hunter", "Prince", "Princess"];
+const roleMalayalam = { Police: "പോലീസ്", Thief: "കള്ളൻ", King: "രാജാവ്", Minister: "മന്ത്രി", Queen: "രാജ്ഞി", Soldier: "സൈനികൻ", Villager: "ഗ്രാമവാസി", Hunter: "വേട്ടക്കാരൻ", Prince: "രാജകുമാരൻ", Princess: "രാജകുമാരി" };
+const emojis = ["😍", "😂", "🔥", "👍", "❤️", "👏", "🎉", "😎", "😢", "🤔", "🥳", "🤯", "👀", "🙌", "💯", "💔", "🎯", "😡", "😭", "😆", "🤗", "😲", "🤩", "🙈", "🤪", "😴", "👻", "🌟", "👋", "🤝"];
+
+function roomRef(path = "") { return ref(db, `rooms/${state.roomCode}${path ? `/${path}` : ""}`); }
+function playerList() { return Object.values(state.players || {}); }
+function me() { return state.players[state.playerId]; }
+function isHost() { return state.host === state.playerId; }
+function initials(name = "?") { return name.trim() ? name.trim().slice(0, 1).toUpperCase() : "?"; }
+function notify(message, type = "") {
+  const region = $("#toast-region");
+  const toast = document.createElement("div");
+  toast.className = `toast ${type}`;
+  toast.innerHTML = `<span>${type === "error" ? "⚠️" : type === "success" ? "✓" : "💬"}</span><span>${escapeHTML(message)}</span>`;
+  region.append(toast);
+  setTimeout(() => toast.remove(), 4200);
+}
+function setTheme(theme) {
+  state.theme = theme;
+  localStorage.setItem("theme", theme);
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  render();
+}
+function closeSubscriptions() {
+  state.unsubscribers.forEach((unsubscribe) => unsubscribe?.());
+  state.unsubscribers = [];
+  clearInterval(state.timerInterval);
+  stopAudio();
+}
+function showModal(content) {
+  $("#modal-root").innerHTML = `<div class="modal-backdrop" data-close-modal><section class="modal">${content}</section></div>`;
+  $(".modal-backdrop").addEventListener("click", (event) => { if (event.target.dataset.closeModal !== undefined) closeModal(); });
+}
+function closeModal() { $("#modal-root").innerHTML = ""; }
+
+async function showAppearance() {
+  showModal(`<div class="modal-head"><div><h2>Appearance</h2><p class="helper">Choose how Police • Thief looks on your device.</p></div><button class="icon-button" data-action="close-modal">×</button></div><div class="stack">
+    <button class="theme-choice ${state.theme === "light" ? "active" : ""}" data-theme="light"><span>☀️ <strong>Light mode</strong><small>Bright and warm</small></span><b></b></button>
+    <button class="theme-choice ${state.theme === "dark" ? "active" : ""}" data-theme="dark"><span>🌙 <strong>Dark mode</strong><small>Easy on the eyes at night</small></span><b></b></button>
+  </div>`);
+}
+
+async function initAudio() {
+  if (audioState.initialized) {
+    audioState.mic = !audioState.mic;
+    audioState.stream?.getAudioTracks().forEach((track) => { track.enabled = audioState.mic; });
+    notify(audioState.mic ? "Microphone on." : "Microphone muted.", "success");
+    render();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) return notify("This browser does not support microphone access.", "error");
+  try {
+    audioState.stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    audioState.initialized = true; audioState.mic = true;
+    audioState.stream.getAudioTracks().forEach((track) => { track.enabled = true; });
+    const usersRef = ref(db, `rooms/${state.roomCode}/users/${audioState.id}`);
+    await set(usersRef, true);
+    onDisconnect(usersRef).remove();
+    const peersRef = ref(db, `rooms/${state.roomCode}/users`);
+    const signalRef = ref(db, `rooms/${state.roomCode}/signals/${audioState.id}`);
+    audioState.subscriptions.push(onValue(peersRef, (snapshot) => {
+      Object.keys(snapshot.val() || {}).filter((peerId) => peerId !== audioState.id).forEach((peerId) => {
+        ensurePeer(peerId, audioState.id < peerId);
+      });
+    }));
+    audioState.subscriptions.push(onValue(signalRef, async (snapshot) => {
+      for (const peerSnapshot of snapshot.children) {
+        const peerId = peerSnapshot.key;
+        for (const signalSnapshot of peerSnapshot.children) {
+          const signalKey = `${peerId}/${signalSnapshot.key}`;
+          if (!audioState.seenSignals.has(signalKey)) {
+            audioState.seenSignals.add(signalKey);
+            await handleSignal(peerId, signalSnapshot.val());
+          }
+        }
+      }
+    }));
+    notify("Microphone connected. You joined room audio.", "success");
+    render();
+  } catch (error) { notify(error.name === "NotAllowedError" ? "Microphone permission was denied." : "Could not start room audio.", "error"); }
+}
+async function ensurePeer(peerId, shouldOffer = false) {
+  if (audioState.peers.has(peerId) || !audioState.stream) return audioState.peers.get(peerId);
+  const peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  audioState.peers.set(peerId, peer);
+  audioState.stream.getTracks().forEach((track) => peer.addTrack(track, audioState.stream));
+  peer.onicecandidate = (event) => { if (event.candidate) set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "candidate", candidate: event.candidate.toJSON() }); };
+  peer.ontrack = (event) => {
+    let audio = document.querySelector(`audio[data-peer-audio="${peerId}"]`);
+    if (!audio) { audio = document.createElement("audio"); audio.dataset.peerAudio = peerId; audio.autoplay = true; document.body.append(audio); }
+    audio.srcObject = event.streams[0]; audio.muted = !audioState.speaker;
+  };
+  peer.onconnectionstatechange = () => { if (["failed", "closed", "disconnected"].includes(peer.connectionState)) { peer.close(); audioState.peers.delete(peerId); document.querySelector(`audio[data-peer-audio="${peerId}"]`)?.remove(); } };
+  if (shouldOffer) {
+    const offer = await peer.createOffer(); await peer.setLocalDescription(offer);
+    await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "offer", sdp: offer.sdp });
+  }
+  return peer;
+}
+async function handleSignal(peerId, signal) {
+  const peer = await ensurePeer(peerId, false); if (!peer || !signal) return;
+  if (signal.type === "offer") {
+    await peer.setRemoteDescription({ type: "offer", sdp: signal.sdp });
+    const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
+    await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "answer", sdp: answer.sdp });
+  } else if (signal.type === "answer" && peer.signalingState !== "stable") {
+    await peer.setRemoteDescription({ type: "answer", sdp: signal.sdp });
+  } else if (signal.type === "candidate" && signal.candidate) {
+    try { await peer.addIceCandidate(signal.candidate); } catch (_) {}
+  }
+}
+function stopAudio() {
+  audioState.subscriptions.forEach((unsubscribe) => unsubscribe?.()); audioState.subscriptions = [];
+  audioState.peers.forEach((peer) => peer.close()); audioState.peers.clear(); audioState.stream?.getTracks().forEach((track) => track.stop());
+  document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => audio.remove());
+  if (state.roomCode && audioState.initialized) remove(ref(db, `rooms/${state.roomCode}/users/${audioState.id}`)).catch(() => {});
+  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.seenSignals.clear();
+}
+function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
+
+async function createRoom() {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    let roomCode;
+    for (let i = 0; i < 8; i += 1) {
+      const candidate = `ROOM${Math.floor(Math.random() * 10000).toString().padStart(4, "0")}`;
+      if (!(await get(ref(db, `rooms/${candidate}`))).exists()) { roomCode = candidate; break; }
+    }
+    if (!roomCode) throw new Error("Could not create a unique room. Try again.");
+    const timestamp = now();
+    await set(ref(db, `rooms/${roomCode}`), {
+      host: state.playerId, maxScore: 2000, gameStarted: false, startingGame: false,
+      createdAt: timestamp, createdReadable: new Date(timestamp).toISOString(),
+      players: { [state.playerId]: playerRecord(timestamp) }
+    });
+    localStorage.setItem("lastRoom", roomCode);
+    await enterRoom(roomCode);
+  } catch (error) { notify(error.message || "Could not create a room.", "error"); }
+  finally { state.busy = false; }
+}
+function playerRecord(timestamp = now(), name = localStorage.getItem("playerName") || "") {
+  return { id: state.playerId, name, role: "", playerType: "", score: 0, isReady: false, isOnline: true, lastSeen: timestamp, joinedAt: timestamp };
+}
+
+async function joinRoom(roomCode) {
+  const code = roomCode.trim().toUpperCase();
+  if (!code) return notify("Please enter a room code.", "error");
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const snapshot = await get(ref(db, `rooms/${code}`));
+    if (!snapshot.exists()) throw new Error("Room does not exist.");
+    const room = snapshot.val() || {};
+    const players = room.players || {};
+    if (room.quitPlayers?.[state.playerId]) throw new Error("You have quit this room. You cannot rejoin.");
+    if (!players[state.playerId] && room.gameStarted) throw new Error("Game already started. Cannot join.");
+    const realUsers = Object.values(players).filter((player) => player?.playerType !== "Bot").length;
+    if (!players[state.playerId] && realUsers >= 10) throw new Error("Room is full. Maximum 10 real users allowed.");
+    if (!players[state.playerId]) await update(ref(db, `rooms/${code}/players/${state.playerId}`), playerRecord());
+    localStorage.setItem("lastRoom", code);
+    await enterRoom(code);
+  } catch (error) { notify(error.message || "Could not join this room.", "error"); }
+  finally { state.busy = false; }
+}
+
+async function joinRandomRoom() {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const snapshot = await get(ref(db, "rooms"));
+    const rooms = snapshot.val() || {};
+    const available = Object.entries(rooms).find(([, room]) => {
+      const players = Object.values(room?.players || {});
+      return !room?.gameStarted && !room?.startingGame && players.filter((p) => p?.playerType !== "Bot").length < 10;
+    });
+    if (!available) throw new Error("No open rooms found right now. Create one instead.");
+    state.busy = false;
+    await joinRoom(available[0]);
+  } catch (error) { notify(error.message || "Could not find a room.", "error"); }
+  finally { state.busy = false; }
+}
+
+async function enterRoom(code) {
+  closeSubscriptions();
+  state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null;
+  subscribeToRoom();
+  render();
+  await updatePresence(true);
+}
+function subscribeToRoom() {
+  state.unsubscribers.push(onValue(roomRef(), (snapshot) => {
+    if (!snapshot.exists()) { notify("This room has been closed.", "error"); leaveRoom(false); return; }
+    const room = snapshot.val() || {};
+    state.players = room.players || {}; state.host = room.host || ""; state.maxScore = Number(room.maxScore || 2000);
+    state.gameStarted = room.gameStarted === true; state.startingGame = room.startingGame === true;
+    state.isShuffling = room.isShuffling === true; state.result = room.result || null; state.winner = room.winner || null;
+    if (state.gameStarted && !state.timerInterval) startTimer(room.roundStartedAt);
+    if (!state.gameStarted) clearInterval(state.timerInterval);
+    render();
+  }));
+  state.unsubscribers.push(onValue(roomRef("messages"), (snapshot) => { state.messages = snapshot.val() || {}; render(); }));
+  onDisconnect(roomRef(`players/${state.playerId}`)).update({ isOnline: false, lastSeen: serverTimestamp() });
+}
+async function updatePresence(online) {
+  if (!state.roomCode) return;
+  try { await update(roomRef(`players/${state.playerId}`), { isOnline: online, lastSeen: serverTimestamp() }); } catch (_) {}
+}
+function startTimer(roundStartedAt) {
+  clearInterval(state.timerInterval);
+  const started = Number(roundStartedAt) || now();
+  const tick = () => { state.timer = Math.max(0, 60 - Math.floor((now() - started) / 1000)); if (state.timer === 0) clearInterval(state.timerInterval); render(); };
+  tick(); state.timerInterval = setInterval(tick, 1000);
+}
+
+async function saveName(name) {
+  const cleanName = name.trim().slice(0, 24);
+  localStorage.setItem("playerName", cleanName);
+  if (!state.roomCode) return;
+  await update(roomRef(`players/${state.playerId}`), { name: cleanName, isReady: false, lastSeen: serverTimestamp() });
+}
+async function setMaxScore(value) {
+  const parsed = Number(value);
+  if (isHost() && Number.isInteger(parsed) && parsed >= 2000) await set(roomRef("maxScore"), parsed);
+}
+async function markReady() {
+  if (!me()?.name?.trim()) return notify("Add your name before marking ready.", "error");
+  await update(roomRef(`players/${state.playerId}`), { isReady: !me().isReady, lastSeen: serverTimestamp() });
+}
+async function removePlayer(id) {
+  if (!isHost() || state.players[id]?.isReady) return;
+  await remove(roomRef(`players/${id}`));
+  notify("Player removed from the room.", "success");
+}
+async function startGame() {
+  const players = playerList();
+  if (!isHost()) return;
+  if (players.length < 3) return notify("At least 3 players are required to start.", "error");
+  if (!players.every((player) => player.isReady)) return notify("Everyone must be ready first.", "error");
+  await set(roomRef("startingGame"), true);
+  const shuffled = [...players].sort(() => Math.random() - .5);
+  const updates = { gameStarted: true, startingGame: false, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
+  shuffled.forEach((player, index) => { updates[`players/${player.id}/role`] = roles[index % roles.length]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
+  await update(roomRef(), updates);
+}
+async function restartGame() {
+  if (!isHost()) return;
+  const updates = { gameStarted: false, startingGame: false, result: null, winner: null, isShuffling: false };
+  playerList().forEach((player) => { updates[`players/${player.id}/role`] = ""; updates[`players/${player.id}/isReady`] = false; });
+  await update(roomRef(), updates); notify("New round is ready.", "success");
+}
+async function guess(targetId) {
+  const current = me(); const target = state.players[targetId];
+  if (!current || current.role !== "Police" || state.result || !target) return;
+  const correct = target.role === "Thief";
+  const message = correct ? `✅ Correct! ${target.name || "The player"} was the Thief.` : `❌ Wrong guess. ${target.name || "That player"} is not the Thief.`;
+  const updates = { result: message };
+  updates[`players/${current.id}/score`] = Number(current.score || 0) + (correct ? 1000 : -500);
+  await update(roomRef(), updates);
+  notify(message, correct ? "success" : "error");
+}
+async function endGame() {
+  if (!isHost()) return;
+  if (!confirm("End this game and show the final scores?")) return;
+  const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+  const winner = sorted[0];
+  await update(roomRef(), { gameStarted: false, startingGame: false, result: "🏁 Final scores are ready.", winner: winner ? { id: winner.id, name: winner.name || "Unnamed player", score: Number(winner.score || 0) } : null });
+}
+async function leaveRoom(ask = true) {
+  if (ask && !confirm("Are you sure you want to leave this room?")) return;
+  if (state.roomCode) {
+    try {
+      await update(roomRef(`players/${state.playerId}`), { isOnline: false, lastSeen: serverTimestamp() });
+      await remove(roomRef(`players/${state.playerId}`));
+    } catch (_) {}
+  }
+  closeSubscriptions(); localStorage.removeItem("lastRoom"); state.roomCode = ""; state.view = "home"; state.players = {}; render();
+}
+async function sendMessage(message) {
+  const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
+  const sender = me()?.name?.trim() || "Unnamed player";
+  await set(push(roomRef("messages")), { sender, message: text, timestamp: serverTimestamp() });
+}
+async function sendReaction(emoji) {
+  await set(push(roomRef("reactions")), { emoji, sender: me()?.name?.trim() || "Player", timestamp: serverTimestamp() });
+  showReaction(emoji, me()?.name?.trim() || "Player");
+}
+function showReaction(emoji, sender) {
+  const bubble = document.createElement("div"); bubble.className = "reaction"; bubble.innerHTML = `<span class="reaction-emoji">${emoji}</span><small>${escapeHTML(sender)}</small>`; document.body.append(bubble); setTimeout(() => bubble.remove(), 2500);
+}
+function shareRoom() {
+  const link = `${location.origin}${location.pathname.replace(/\/$/, "")}/${state.roomCode}`;
+  const text = `🎮 Join my Police • Thief game room!\nRoom Code: ${state.roomCode}\n${link}`;
+  if (navigator.share) navigator.share({ title: "Police • Thief", text, url: link }).catch(() => {}); else { navigator.clipboard?.writeText(text); notify("Room link copied.", "success"); }
+}
+
+function homeView() {
+  return `<main class="screen"><header class="topbar"><button class="icon-button" data-action="appearance" title="Appearance settings">☷</button></header><div class="entry-content">
+    <div class="brand"><img src="logo.png" alt="Police Thief logo"><p class="brand-copy">A social deduction game of<br>police, thieves and clever guesses.</p></div>
+    <section class="entry-card"><h1>Ready to play?</h1><p class="helper">Join friends with a room code or start a new game.</p><div class="stack">
+      <label class="field"><span class="field-icon">⌕</span><input id="room-code" maxlength="8" placeholder="ROOM1234" aria-label="Room code" autocomplete="off"></label>
+      <button class="button primary" data-action="join">↪ <span>Join room</span></button><button class="button outline" data-action="create">＋ <span>Create a new room</span></button>
+      <div class="divider">OR</div><button class="button coral" data-action="random">⤨ <span>Join a random room</span></button>
+    </div></section><button class="tutorial" data-action="tutorial">◉&nbsp; How to play · എങ്ങനെ കളിക്കാം?</button>
+  </div></main>`;
+}
+function lobbyView() {
+  const list = playerList(); const current = me() || {}; const readyCount = list.filter((player) => player.isReady).length; const everyoneReady = list.length > 0 && readyCount === list.length;
+  const name = escapeHTML(current.name || localStorage.getItem("playerName") || "");
+  return `<section class="panel hero-panel"><span class="hero-icon">♟</span><div><strong>Lobby</strong><span>Add your name and get ready when everyone is in.</span></div></section>
+    <section class="panel name-panel"><div class="panel-title">Set up your player</div><p class="panel-subtitle">Choose a name your friends will recognize.</p><label class="field"><span class="field-icon">♙</span><input id="player-name" value="${name}" placeholder="e.g. Alex" maxlength="24" autocomplete="nickname"></label></section>
+    ${isHost() ? `<section class="panel score-panel"><div class="score-head"><div class="panel-title"><span class="accent">⚑</span> Game target</div><span class="score-pill">${state.maxScore} pts</span></div><p class="panel-subtitle">The first player to reach this score wins.</p><label class="field"><span class="field-icon">⌁</span><input id="max-score" type="number" min="2000" step="100" value="${state.maxScore}" aria-label="Maximum score"></label></section>` : ""}
+    <section class="panel"><div class="ready-head"><div class="panel-title"><span style="color:var(--green)">✓</span> Ready check</div><span class="ready-count">${readyCount}/${list.length}</span></div><p class="ready-copy">${current.isReady ? (everyoneReady ? "Everyone is ready. The host can start the game." : "You are ready. Waiting for the others.") : "Tap ready when you are set to play."}</p><div class="button-row"><button class="button ${current.isReady ? "green" : "primary"}" data-action="ready">✓ <span>${current.isReady ? (isHost() ? "Waiting for others…" : "Ready") : "Ready"}</span></button>${everyoneReady ? `<button class="button green" data-action="start" ${!isHost() ? "disabled" : ""}>▶ <span>${state.startingGame ? "Starting game…" : "Start game"}</span></button>` : ""}</div></section>
+    <div class="section-title">♙ <span>Players</span></div><div class="player-list">${list.length ? list.map(playerRow).join("") : `<div class="empty-state">Waiting for players…</div>`}</div>`;
+}
+function playerRow(player) {
+  const isMe = player.id === state.playerId; const canRemove = isHost() && !player.isReady && !isMe && !state.gameStarted;
+  return `<div class="player-row"><div class="player-avatar ${player.isReady ? "ready" : ""}">${player.isReady ? "✓" : initials(player.name)}</div><div class="player-info"><div class="player-name">${escapeHTML(player.name || "(No Name)")}${isMe ? " · You" : ""}</div><div class="player-status ${player.isReady ? "ready" : ""}">${player.isReady ? "Ready to play" : "Not ready yet"}</div></div>${canRemove ? `<button class="mini-button" data-action="remove-player" data-player-id="${player.id}" title="Remove player">♙×</button>` : `<span style="color:var(--muted)">›</span>`}</div>`;
+}
+function gameView() {
+  const current = me() || {}; const all = playerList(); const police = all.find((player) => player.role === "Police"); const targets = all.filter((player) => player.id !== state.playerId && player.role);
+  const role = current.role || "Assigning role…"; const isFinal = state.result?.startsWith("🏁");
+  return `${isFinal ? finalCard() : `<div class="game-card"><div class="role-card"><div class="role-icon">♜</div><div><div class="overline">Your role</div><div class="role-name">${escapeHTML(roleMalayalam[current.role] || role)}</div><div class="role-en">${escapeHTML(current.role || "The first round is starting")}</div></div><span class="lock">⌑</span></div></div>
+    ${current.role === "Police" ? `<div class="timer-card"><div class="timer-head">◷ <span>Time to make your guess</span><span class="timer-value">${state.timer}s</span></div><div class="progress"><span style="width:${(state.timer / 60) * 100}%"></span></div></div><div class="guess-title"><span>⌕</span><div><strong>Find the thief</strong><small>Choose the player you think is the thief.</small></div></div><div class="guess-list">${targets.map((player, index) => `<button class="guess-card" data-action="guess" data-player-id="${player.id}" ${state.result ? "disabled" : ""}><span class="number">${index + 1}</span><span class="player-info"><span class="player-name">${escapeHTML(player.name || "Unnamed player")}</span><span class="player-status ${player.isOnline ? "ready" : ""}">${player.isOnline ? "Online · ready to be guessed" : "Offline"}</span></span><span class="guess-action">⌕</span></button>`).join("")}</div>` : `<div class="police-card"><span style="font-size:28px">♜</span><div><span>The police is</span><strong>${escapeHTML(police?.name || "Assigning police…")}</strong><span>Stay sharp and watch the table.</span></div></div>`}
+    ${state.result && !isFinal ? `<div class="result-card"><span class="result-icon">${state.result.startsWith("✅") ? "✓" : "!"}</span><span>${escapeHTML(state.result)}</span></div>` : ""}
+    ${scoreboard()}${isHost() ? hostControls() : ""}`}`;
+}
+function scoreboard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); return `<section class="panel scoreboard"><div class="scoreboard-head"><div class="panel-title">Scoreboard</div><button class="icon-button" data-action="scoreboard">${state.scoreboardOpen ? "⌃" : "⌄"}</button></div>${state.scoreboardOpen ? `<div class="scoreboard-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${player.isOnline ? "Online" : "Offline"} · ${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : ""}</section>`; }
+function hostControls() { return `<section class="host-card"><div class="panel-title">⚙ Host controls</div><div class="stack"><button class="button coral" data-action="end-game">◉ <span>${state.result?.startsWith("🏁") ? "End room" : "End game and show scores"}</span></button>${state.result?.startsWith("🏁") ? `<button class="button outline" data-action="restart">↻ <span>Play another round</span></button>` : ""}</div></section>`; }
+function finalCard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); const winner = sorted[0]; return `<section class="panel final-card"><div class="panel-title">🏆 <span>Final scores</span></div>${winner ? `<div class="winner"><span class="winner-icon">★</span><span class="winner-name">${escapeHTML(winner.name || "Unnamed player")}</span><span class="winner-score">${Number(winner.score || 0)}</span></div><div class="final-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : `<p>Final scores are ready.</p>`}</section>`; }
+function chatDock() { const sorted = Object.values(state.messages || {}).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)).slice(-3); return `${state.chatOpen ? `<div class="chat-box"><div class="chat-head">◉ <span>Live chat</span><button class="icon-button" data-action="chat-close">×</button></div><div class="messages">${sorted.length ? sorted.map((message) => `<div class="message"><strong>${escapeHTML(message.sender)}:</strong> ${escapeHTML(message.message)}</div>`).join("") : `<span class="helper">No messages yet. Say hello!</span>`}</div><form class="chat-form" data-form="chat"><input name="message" placeholder="Say something…" maxlength="160" autocomplete="off"><button>↑</button></form></div>` : `<button class="chat-preview" data-action="chat-open">◉ <span>Show messages</span></button>`}<nav class="dock"><button class="dock-item" data-action="chat-open"><span class="dock-icon" style="background:rgba(183,167,240,.16);color:#b7a7f0">◉</span><span class="dock-label">Messages</span></button><button class="dock-item" data-action="emoji"><span class="dock-icon" style="background:rgba(242,184,75,.16);color:#f2b84b">☺</span><span class="dock-label">React</span></button><button class="dock-item" data-action="mic"><span class="dock-icon" style="background:rgba(110,208,164,.16);color:#6ed0a4">${audioState.mic ? "♩" : "♩̸"}</span><span class="dock-label">${audioState.mic ? "Mute" : "Unmute"}</span></button><button class="dock-item" data-action="sound"><span class="dock-icon" style="background:rgba(122,196,224,.16);color:#7ac4e0">${audioState.speaker ? "◖" : "◗"}</span><span class="dock-label">${audioState.speaker ? "Sound" : "Muted"}</span></button><button class="dock-item" data-action="speaker"><span class="dock-icon" style="background:rgba(122,196,224,.16);color:#7ac4e0">◉</span><span class="dock-label">Speaker</span></button></nav>`; }
+function roomView() { const content = state.gameStarted ? gameView() : (state.result?.startsWith("🏁") ? finalCard() : lobbyView()); return `<main class="room-app"><header class="room-header"><div class="room-title">Room: ${escapeHTML(state.roomCode)}</div><button class="icon-button" data-action="share" title="Share room">⌯</button><button class="icon-button" data-action="leave" title="Quit room" style="color:var(--coral)">↪</button></header><div class="room-main">${content}</div>${chatDock()}</main>`; }
+function render() { document.documentElement.classList.toggle("dark", state.theme === "dark"); $("#app").innerHTML = state.view === "home" ? homeView() : roomView(); bindEvents(); }
+
+function bindEvents() {
+  document.querySelectorAll("[data-action]").forEach((element) => element.addEventListener("click", async () => {
+    const action = element.dataset.action;
+    if (action === "appearance") return showAppearance(); if (action === "close-modal") return closeModal(); if (action === "join") return joinRoom($("#room-code")?.value || ""); if (action === "create") return createRoom(); if (action === "random") return joinRandomRoom();
+    if (action === "tutorial") return window.open("https://www.youtube.com/watch?v=QovcaTYNLlE", "_blank", "noopener"); if (action === "ready") return markReady(); if (action === "start") return startGame(); if (action === "remove-player") return removePlayer(element.dataset.playerId);
+    if (action === "share") return shareRoom(); if (action === "leave") return leaveRoom(); if (action === "scoreboard") { state.scoreboardOpen = !state.scoreboardOpen; return render(); }
+    if (action === "guess") return guess(element.dataset.playerId); if (action === "end-game") return endGame(); if (action === "restart") return restartGame(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
+    if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return notify("Browser audio output follows your device speaker settings.");
+  }));
+  document.querySelectorAll("[data-theme]").forEach((button) => button.addEventListener("click", () => { setTheme(button.dataset.theme); closeModal(); }));
+  $("#room-code")?.addEventListener("input", (event) => { event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""); });
+  $("#room-code")?.addEventListener("keydown", (event) => { if (event.key === "Enter") joinRoom(event.target.value); });
+  $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
+  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
+}
+function showEmojiPicker() { showModal(`<div class="modal-head"><div><h2>Send a reaction</h2><p class="helper">Tap an emoji to send it to everyone.</p></div><button class="icon-button" data-action="close-modal">×</button></div><div class="emoji-grid">${emojis.map((emoji) => `<button class="emoji-button" data-emoji="${emoji}">${emoji}</button>`).join("")}</div>`); document.querySelectorAll("[data-emoji]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendReaction(button.dataset.emoji); })); }
+
+window.addEventListener("beforeunload", () => updatePresence(false));
+window.addEventListener("online", () => state.roomCode && updatePresence(true));
+document.addEventListener("visibilitychange", () => state.roomCode && updatePresence(!document.hidden));
+
+async function restoreRoom() {
+  const pathRoom = location.pathname.split("/").filter(Boolean).pop()?.toUpperCase();
+  if (pathRoom && /^ROOM\d{4}$/.test(pathRoom)) {
+    await joinRoom(pathRoom);
+    return;
+  }
+  const lastRoom = localStorage.getItem("lastRoom");
+  if (!lastRoom) return render();
+  try { const snapshot = await get(ref(db, `rooms/${lastRoom}/players/${state.playerId}`)); if (snapshot.exists()) await enterRoom(lastRoom); else { localStorage.removeItem("lastRoom"); render(); } }
+  catch (_) { render(); }
+}
+restoreRoom();
