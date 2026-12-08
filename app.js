@@ -242,6 +242,13 @@ async function joinRandomRoom() {
       const realUsers = players.filter((player) => player?.playerType !== "Bot").length;
       const hasBots = players.some((player) => player?.playerType === "Bot");
       return room?.isPublic === true && !room?.gameStarted && !room?.startingGame && realUsers < 10 && (players.length < 10 || hasBots) && currentTime - createdAt <= 5 * 60 * 1000 && !room?.quitPlayers?.[state.playerId];
+    }).sort(([, firstRoom], [, secondRoom]) => {
+      const firstPlayers = Object.values(firstRoom?.players || {});
+      const secondPlayers = Object.values(secondRoom?.players || {});
+      const firstRealUsers = firstPlayers.filter((player) => player?.playerType !== "Bot").length;
+      const secondRealUsers = secondPlayers.filter((player) => player?.playerType !== "Bot").length;
+      if (firstRealUsers !== secondRealUsers) return secondRealUsers - firstRealUsers;
+      return Number(secondRoom?.createdAt || 0) - Number(firstRoom?.createdAt || 0);
     });
     for (const [code] of candidates) {
       if (await registerPlayerInRoom(code)) {
