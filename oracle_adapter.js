@@ -1,6 +1,6 @@
 import { io } from "https://cdn.socket.io/4.8.1/socket.io.esm.min.js";
 
-const url = globalThis.ORACLE_GAME_URL || "http://localhost:3000";
+const url = globalThis.ORACLE_GAME_URL || "https://40-233-119-248.sslip.io";
 const socket = io(url, { transports: ["websocket"], autoConnect: true });
 const pending = new Map();
 const rooms = new Map();
