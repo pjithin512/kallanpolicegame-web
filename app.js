@@ -803,9 +803,9 @@ function showAudioSticker(reaction, sender) {
   setTimeout(() => bubble.remove(), 5500);
 }
 function shareRoom() {
-  // GitHub Pages does not rewrite /room_xxx paths to index.html. Use a query
-  // link so shared room URLs work on both GitHub Pages and Netlify.
-  const link = `${location.origin}${location.pathname}?room=${encodeURIComponent(state.roomCode)}`;
+  // Keep room-code sharing on the existing Netlify entry point. The game UI
+  // itself remains hosted on GitHub Pages.
+  const link = `https://zingy-cuchufli-635f59.netlify.app/${encodeURIComponent(state.roomCode)}`;
   const text = `🎮 Join my Police • Thief game room!\nRoom Code: ${state.roomCode}\n${link}`;
   if (navigator.share) navigator.share({ title: "Police • Thief", text, url: link }).catch(() => {}); else { navigator.clipboard?.writeText(text); notify("Room link copied.", "success"); }
 }
