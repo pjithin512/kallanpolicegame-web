@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Police • Thief</title>
+  </head>
+  <body>
+    <script>
+      const parts = location.pathname.split('/').filter(Boolean);
+      const room = parts.at(-1) || '';
+      const base = '/kallanpolicegame-web/';
+      location.replace(`${base}?room=${encodeURIComponent(room)}`);
+    </script>
+  </body>
+</html>

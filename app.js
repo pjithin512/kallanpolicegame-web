@@ -1,21 +1,7 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import {
-  getDatabase, ref, get, set, update, remove, push, onValue, onChildAdded,
-  onDisconnect, serverTimestamp
-} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-database.js";
-
-const firebaseConfig = {
-  apiKey: "AIzaSyDaP0V6eLcwiSKjyeyfiA7UZV1vWrVAYDE",
-  authDomain: "secretrolegame.firebaseapp.com",
-  databaseURL: "https://secretrolegame-default-rtdb.firebaseio.com",
-  projectId: "secretrolegame",
-  storageBucket: "secretrolegame.firebasestorage.app",
-  messagingSenderId: "1078878956717",
-  appId: "1:1078878956717:web:b06a187afb72e5a805aa24"
-};
-
-const app = initializeApp(firebaseConfig);
-const db = getDatabase(app);
+  db, ref, get, set, update, remove, push, onValue, onChildAdded,
+  onDisconnect, serverTimestamp, runTransaction
+} from "./supabase_adapter.js";
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const escapeHTML = (value = "") => String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
 const now = () => Date.now();
@@ -24,6 +10,7 @@ const randomId = () => (crypto.randomUUID ? crypto.randomUUID() : `web_${Date.no
 const state = {
   view: "home", roomCode: "", playerId: localStorage.getItem("playerId") || randomId(),
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
+  isPublic: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
   timer: 60, timerInterval: null, roundStartedAt: null, busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
@@ -79,6 +66,10 @@ function roomRef(path = "") { return ref(db, `rooms/${state.roomCode}${path ? `/
 function playerList() { return Object.values(state.players || {}); }
 function me() { return state.players[state.playerId]; }
 function isHost() { return state.host === state.playerId; }
+function displayName(player, fallback = "Guest") {
+  const name = player?.name?.toString().trim();
+  return name || fallback;
+}
 function initials(name = "?") { return name.trim() ? name.trim().slice(0, 1).toUpperCase() : "?"; }
 function shuffled(items) {
   const values = [...items];
@@ -88,19 +79,42 @@ function shuffled(items) {
   }
   return values;
 }
-function roundRoles(playerCount) {
+function isBotPlayer(player) {
+  return player?.playerType?.toString().toLowerCase() === "bot" || player?.id?.toString().toLowerCase().startsWith("bot_");
+}
+function isFinalResult(result = state.result) {
+  return /^(🏁|🏆)/.test(result || "");
+}
+function roundRoles(players, { humanOnly = false } = {}) {
+  const shuffledPlayers = shuffled(players);
+  const humanPlayers = shuffledPlayers.filter((player) => !isBotPlayer(player));
+  if (shuffledPlayers.length < 2 || (humanOnly && humanPlayers.length < 2)) return null;
+
   const otherRoles = roles.filter((role) => role !== "Police" && role !== "Thief");
-  return shuffled(["Police", "Thief", ...otherRoles]).slice(0, playerCount);
+  const assignedRoles = humanOnly
+    ? []
+    : ["Police", "Thief", ...shuffled(otherRoles).slice(0, Math.max(0, shuffledPlayers.length - 2))];
+  while (assignedRoles.length < shuffledPlayers.length) assignedRoles.push(...shuffled(otherRoles));
+
+  if (humanOnly) {
+    const policeIndex = shuffledPlayers.findIndex((player) => !isBotPlayer(player));
+    const thiefIndex = shuffledPlayers.findIndex((player, index) => !isBotPlayer(player) && index !== policeIndex);
+    assignedRoles[policeIndex] = "Police";
+    assignedRoles[thiefIndex] = "Thief";
+  }
+  return { players: shuffledPlayers, roles: assignedRoles.slice(0, shuffledPlayers.length) };
 }
 function toastRegion() {
   let region = $("#toast-region");
   if (!region) {
     region = document.createElement("div");
     region.id = "toast-region";
-    region.className = "toast-region";
-    region.setAttribute("aria-live", "polite");
-    document.body.append(region);
   }
+  // Keep the toast host outside the rendered app so a screen re-render cannot
+  // hide it inside a clipped or transformed game panel.
+  if (region.parentElement !== document.body) document.body.append(region);
+  region.className = "toast-region";
+  region.setAttribute("aria-live", "polite");
   return region;
 }
 function notify(message, type = "") {
@@ -108,7 +122,12 @@ function notify(message, type = "") {
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
   toast.setAttribute("role", type === "error" ? "alert" : "status");
-  toast.innerHTML = `<span>${type === "error" ? "⚠️" : type === "success" ? "✓" : "💬"}</span><span class="toast-copy">${escapeHTML(message)}</span>`;
+  const icon = document.createElement("span");
+  icon.textContent = type === "error" ? "⚠️" : type === "success" ? "✓" : "💬";
+  const copy = document.createElement("span");
+  copy.className = "toast-copy";
+  copy.textContent = String(message ?? "");
+  toast.append(icon, copy);
   region.append(toast);
   setTimeout(() => toast.remove(), 4200);
 }
@@ -298,29 +317,45 @@ function botNamesForRoom(roomCode) {
   return [...botNames].sort(() => { seed = (seed * 1664525 + 1013904223) & 0x7fffffff; return (seed % 3) - 1; }).slice(0, 9);
 }
 async function registerPlayerInRoom(code, knownRoom = null) {
-  const room = knownRoom || await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}`);
-  if (!room || typeof room !== "object" || room.gameStarted === true || room.startingGame === true) return false;
-  const players = { ...(room.players || {}) };
-  const updates = {};
-  if (players[state.playerId]) {
-    updates[state.playerId] = { ...players[state.playerId], id: state.playerId, isOnline: true, lastSeen: now() };
-  } else {
-    if (Object.keys(players).length >= 10) {
-      const botId = Object.keys(players).find((id) => players[id]?.playerType === "Bot");
-      if (!botId) return false;
-      updates[botId] = null;
+  // The room transaction makes the join check and player write one operation.
+  // If the host wins the start transaction first, this callback retries and
+  // then aborts instead of adding a player to a game that is being started.
+  const targetRoomRef = ref(db, `rooms/${code}`);
+  // REST discovery above does not populate the modular SDK cache. Prime it so
+  // the first transaction callback receives the current room instead of null.
+  const roomSnapshot = await get(targetRoomRef);
+  if (!roomSnapshot.exists()) return false;
+  const result = await runTransaction(targetRoomRef, (currentRoom) => {
+    // A new browser context invokes the first transaction callback with its
+    // empty local cache. The room was fetched above, so use that snapshot only
+  // to seed the transaction; Supabase retries against the authoritative
+    // server value before committing if it is stale.
+    const seedRoom = currentRoom && typeof currentRoom === "object"
+      ? currentRoom
+      : (knownRoom && typeof knownRoom === "object" ? knownRoom : null);
+    if (!seedRoom) return;
+    const room = { ...seedRoom };
+    const players = { ...(room.players || {}) };
+    const existingPlayer = players[state.playerId];
+    // Existing members may reconnect to an active or finished room. Only a
+    // new player is blocked by the game-start/final-score state.
+    if (!existingPlayer && (room.gameStarted === true || room.startingGame === true || isFinalResult(room.result) || room.winner)) return;
+    if (existingPlayer) {
+      players[state.playerId] = { ...players[state.playerId], id: state.playerId, isOnline: true, lastSeen: now() };
+    } else {
+      if (Object.keys(players).length >= 10) {
+        const botId = Object.keys(players).find((id) => players[id]?.playerType === "Bot");
+        if (!botId) return;
+        delete players[botId];
+      }
+      if (Object.keys(players).length >= 10) return;
+      players[state.playerId] = playerRecord();
     }
-    if (Object.keys(players).length >= 10 && !Object.keys(updates).some((id) => updates[id] === null)) return false;
-    updates[state.playerId] = playerRecord();
-  }
-  const response = await fetch(`${firebaseConfig.databaseURL}/rooms/${encodeURIComponent(code)}/players.json`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(updates),
+    room.players = players;
+    return room;
   });
-  if (!response.ok) return false;
-  const joinedPlayer = await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}/players/${encodeURIComponent(state.playerId)}`);
-  return !!joinedPlayer;
+
+  return result.committed && result.snapshot.child(`players/${state.playerId}`).exists();
 }
 
 async function joinRoom(roomCode) {
@@ -344,30 +379,20 @@ async function joinRoom(roomCode) {
   finally { state.busy = false; }
 }
 
-async function fetchDatabaseValue(path, query = "") {
-  const response = await fetch(`${firebaseConfig.databaseURL}/${path}.json${query}`, { cache: "no-store" });
-  if (!response.ok) throw new Error(`Firebase request failed (${response.status}).`);
-  return response.json();
+async function fetchDatabaseValue(path) {
+  return (await get(ref(db, path))).val();
 }
 
 async function loadPublicRandomRooms() {
-  const shallowRooms = await fetchDatabaseValue("rooms", "?shallow=true");
-  const roomCodes = Object.keys(shallowRooms || {})
+  const rooms = await fetchDatabaseValue("rooms");
+  const roomCodes = Object.keys(rooms || {})
     .filter((code) => code.startsWith("room_"))
     .sort((first, second) => Number(second.slice(5)) - Number(first.slice(5)));
-  const publicFlags = await Promise.all(roomCodes.map(async (code) => [code, await fetchDatabaseValue(`rooms/${encodeURIComponent(code)}/isPublic`)]));
-  const publicCodes = publicFlags.filter(([, isPublic]) => isPublic === true).map(([code]) => code);
-  return Promise.all(publicCodes.map(async (code) => {
-    const roomPath = `rooms/${encodeURIComponent(code)}`;
-    const [gameStarted, startingGame, createdAt, players, quitPlayer] = await Promise.all([
-      fetchDatabaseValue(`${roomPath}/gameStarted`),
-      fetchDatabaseValue(`${roomPath}/startingGame`),
-      fetchDatabaseValue(`${roomPath}/createdAt`),
-      fetchDatabaseValue(`${roomPath}/players`),
-      fetchDatabaseValue(`${roomPath}/quitPlayers/${encodeURIComponent(state.playerId)}`)
-    ]);
-    return [code, { isPublic: true, gameStarted, startingGame, createdAt, players: players || {}, quitPlayers: quitPlayer ? { [state.playerId]: quitPlayer } : {} }];
-  }));
+  return roomCodes.map((code) => {
+    const room = rooms[code] || {};
+    const quitPlayer = room.quitPlayers?.[state.playerId];
+    return [code, { isPublic: room.isPublic === true, gameStarted: room.gameStarted, startingGame: room.startingGame, result: room.result, winner: room.winner, createdAt: room.createdAt, players: room.players || {}, quitPlayers: quitPlayer ? { [state.playerId]: quitPlayer } : {} }];
+  });
 }
 
 async function joinRandomRoom() {
@@ -379,7 +404,7 @@ async function joinRandomRoom() {
       const players = Object.values(room?.players || {});
       const realUsers = players.filter((player) => player?.playerType !== "Bot").length;
       const hasBots = players.some((player) => player?.playerType === "Bot");
-      return room?.isPublic === true && room?.gameStarted !== true && room?.startingGame !== true && realUsers < 10 && (players.length < 10 || hasBots) && !room?.quitPlayers?.[state.playerId];
+      return room?.isPublic === true && room?.gameStarted !== true && room?.startingGame !== true && !isFinalResult(room?.result) && !room?.winner && realUsers < 10 && (players.length < 10 || hasBots) && !room?.quitPlayers?.[state.playerId];
     }).sort(([, firstRoom], [, secondRoom]) => Number(secondRoom?.createdAt || 0) - Number(firstRoom?.createdAt || 0));
     for (const [code, room] of candidates) {
       if (await registerPlayerInRoom(code, room)) {
@@ -404,7 +429,7 @@ async function joinRandomRoom() {
 
 async function enterRoom(code) {
   closeSubscriptions();
-  state.roomCode = code; state.view = "room"; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.messageKeys = new Set(); state.messagesReady = false;
+  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.messageKeys = new Set(); state.messagesReady = false;
   state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
@@ -414,7 +439,7 @@ function subscribeToRoom() {
   state.unsubscribers.push(onValue(roomRef(), (snapshot) => {
     if (!snapshot.exists()) { notify("Room no longer exists.", "error"); leaveRoom(false); return; }
     const room = snapshot.val() || {};
-    state.players = room.players || {}; state.host = room.host || ""; state.maxScore = Number(room.maxScore || 2000);
+    state.players = room.players || {}; state.host = room.host || ""; state.maxScore = Number(room.maxScore || 2000); state.isPublic = room.isPublic === true;
     if (state.view === "room" && !state.players[state.playerId]) {
       notify("You were removed from this room.", "error");
       leaveRoom(false);
@@ -422,7 +447,7 @@ function subscribeToRoom() {
     }
     state.gameStarted = room.gameStarted === true; state.startingGame = room.startingGame === true;
     const nextResult = room.result || null;
-    if (state.resultReady && nextResult !== state.result && /^(✅|❌)/.test(nextResult)) notify(nextResult, nextResult.startsWith("✅") ? "success" : "error");
+    if (state.resultReady && nextResult !== state.result && /^(✅|❌|⚠️)/.test(nextResult)) notify(nextResult, nextResult.startsWith("✅") ? "success" : "error");
     state.result = nextResult; state.resultReady = true; state.isShuffling = room.isShuffling === true; state.winner = room.winner || null;
     const nextRoundStartedAt = room.roundStartedAt || null;
     if (state.gameStarted && !state.isShuffling && nextRoundStartedAt !== state.roundStartedAt) {
@@ -444,7 +469,7 @@ function subscribeToRoom() {
       const sender = incomingMessage.sender?.toString().trim() || "New message";
       const text = incomingMessage.message?.toString().trim() || "";
       const preview = text.length > 75 ? `${text.slice(0, 75)}…` : text;
-      notify(`${sender}\n${preview}`, "success");
+      notify(`${sender}\n${preview}`, "message");
     }
     render();
   }));
@@ -503,35 +528,121 @@ async function removePlayer(id) {
     notify("Could not remove this player. Try again.", "error");
   }
 }
+async function lockRoomForStart({ minimumPlayers = null, requireReady = true } = {}) {
+  return runTransaction(roomRef(), (currentRoom) => {
+    if (!currentRoom || typeof currentRoom !== "object") return;
+    const room = { ...currentRoom };
+    if (room.host !== state.playerId || room.gameStarted === true || room.startingGame === true) return;
+
+    const players = Object.entries(room.players || {}).map(([id, player]) => ({
+      ...(player || {}),
+      id: player?.id || id,
+    }));
+    const humanCount = players.filter((player) => !isBotPlayer(player)).length;
+    const validPlayerCount = minimumPlayers === null
+      ? (room.isPublic === true ? players.length >= 3 : humanCount >= 2)
+      : players.length >= minimumPlayers;
+    if (!validPlayerCount || (requireReady && !players.every((player) => player.isReady === true))) return;
+
+    room.startingGame = true;
+    room.startingGameAt = now();
+    return room;
+  });
+}
+
 async function startGame() {
-  const players = playerList();
   if (!isHost()) return;
-  if (players.length < 3) return notify("At least 3 players are required to start.", "error");
-  if (!players.every((player) => player.isReady)) return notify("Could not start the game. Please try again.", "error");
+  let startLocked = false;
   try {
-    await set(roomRef("startingGame"), true);
-    const shuffledPlayers = shuffled(players);
-    const assignedRoles = roundRoles(shuffledPlayers.length);
-    const updates = { gameStarted: true, startingGame: false, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
+    const lockResult = await lockRoomForStart();
+    if (!lockResult.committed) return notify("The room changed before starting. Check that all players are ready and try again.", "error");
+    startLocked = true;
+    const room = lockResult.snapshot.val() || {};
+    const players = Object.entries(room.players || {}).map(([id, player]) => ({ ...(player || {}), id: player?.id || id }));
+    const assignment = roundRoles(players, { humanOnly: room.isPublic !== true });
+    if (!assignment) throw new Error("At least 2 real players are required: one Police and one Thief.");
+    const shuffledPlayers = assignment.players;
+    const assignedRoles = assignment.roles;
+    const updates = { gameStarted: true, startingGame: false, startingGameAt: null, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
     shuffledPlayers.forEach((player, index) => { updates[`players/${player.id}/role`] = assignedRoles[index]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
     await update(roomRef(), updates);
-  } catch (_) {
-    await update(roomRef(), { startingGame: false }).catch(() => {});
-    notify("Could not start the game. Please try again.", "error");
+  } catch (error) {
+    if (startLocked) await update(roomRef(), { startingGame: false, startingGameAt: null }).catch(() => {});
+    notify(error.message || "Could not start the game. Please try again.", "error");
   }
 }
-async function restartGame() {
+function showRestartModal() {
   if (!isHost()) return;
-  const updates = { gameStarted: false, startingGame: false, result: null, winner: null, isShuffling: false };
-  playerList().forEach((player) => { updates[`players/${player.id}/role`] = ""; updates[`players/${player.id}/isReady`] = false; });
-  await update(roomRef(), updates);
+  showModal(`<div class="modal-head"><div><h2>Restart game</h2><p class="helper">Set the target score for the new game. Player scores will reset to 0.</p></div><button class="icon-button" data-action="close-modal">×</button></div><div class="stack">
+    <label class="field"><span class="field-icon">${materialIcon("flag")}</span><input id="restart-max-score" type="number" min="2000" step="100" value="${state.maxScore}" aria-label="New target score"></label>
+    <button class="button green" data-action="confirm-restart">${materialIcon("replay")} <span>Update score and restart</span></button>
+  </div>`);
+  $("#restart-max-score")?.focus();
+  $("[data-action=close-modal]")?.addEventListener("click", closeModal);
+  $("[data-action=confirm-restart]")?.addEventListener("click", restartGame);
+}
+async function restartGame() {
+  if (!isHost() || state.busy) return;
+  const parsedScore = Number($("#restart-max-score")?.value || state.maxScore);
+  if (!Number.isInteger(parsedScore) || parsedScore < 2000) {
+    return notify("Target score must be a whole number of at least 2000.", "error");
+  }
+  closeModal();
+  state.busy = true;
+  let startLocked = false;
+  try {
+    const lockResult = await lockRoomForStart({ minimumPlayers: 3, requireReady: false });
+    if (!lockResult.committed) {
+      const lobbyResult = await runTransaction(roomRef(), (currentRoom) => {
+        if (!currentRoom || typeof currentRoom !== "object") return;
+        const room = { ...currentRoom };
+        if (room.host !== state.playerId || room.gameStarted === true || room.startingGame === true) return;
+        const players = { ...(room.players || {}) };
+        if (Object.keys(players).length >= 3) return;
+        room.gameStarted = false;
+        room.startingGame = false;
+        room.result = null;
+        room.winner = null;
+        room.isShuffling = false;
+        room.guessTimedOut = false;
+        Object.entries(players).forEach(([id, player]) => {
+          players[id] = { ...(player || {}), role: "", score: 0, isReady: false };
+        });
+        room.players = players;
+        return room;
+      });
+      if (lobbyResult.committed) {
+        notify("At least 3 players are required. The lobby is open for another player.", "error");
+      } else {
+        notify("The room changed before restarting. Please try again.", "error");
+      }
+      return;
+    }
+    startLocked = true;
+    const room = lockResult.snapshot.val() || {};
+    const players = Object.entries(room.players || {}).map(([id, player]) => ({ ...(player || {}), id: player?.id || id }));
+    const assignment = roundRoles(players, { humanOnly: room.isPublic !== true });
+    if (!assignment) throw new Error("At least 2 real players are required to restart.");
+    const updates = { maxScore: parsedScore, gameStarted: true, startingGame: false, startingGameAt: null, result: null, winner: null, isShuffling: false, guessTimedOut: false, roundStartedAt: serverTimestamp() };
+    assignment.players.forEach((player, index) => {
+      updates[`players/${player.id}/role`] = assignment.roles[index];
+      updates[`players/${player.id}/score`] = 0;
+      updates[`players/${player.id}/isReady`] = true;
+    });
+    await update(roomRef(), updates);
+  } catch (error) {
+    if (startLocked) await update(roomRef(), { startingGame: false, startingGameAt: null }).catch(() => {});
+    notify(error.message || "Could not restart the game. Please try again.", "error");
+  } finally {
+    state.busy = false;
+  }
 }
 async function guess(targetId) {
   const current = me(); const target = state.players[targetId];
   if (!current || current.role !== "Police" || state.result || !target) return;
   const correct = target.role === "Thief";
-  const guessedName = target.name?.trim() || "Unnamed player";
-  const thiefName = playerList().find((player) => player.role === "Thief")?.name?.trim() || "Unnamed player";
+  const guessedName = displayName(target);
+  const thiefName = displayName(playerList().find((player) => player.role === "Thief"));
   const message = correct ? `✅ Police guessed ${guessedName} correctly: ${thiefName} was the Thief!` : `❌ Wrong guess! 😅 Police guessed ${guessedName}. ${thiefName} was the real Thief.`;
   const updates = { result: message };
   updates[`players/${current.id}/score`] = Number(current.score || 0) + (correct ? 1000 : -500);
@@ -545,13 +656,13 @@ async function guess(targetId) {
 async function reshuffleRoles() {
   const playersSnapshot = await get(roomRef("players"));
   const players = Object.values(playersSnapshot.val() || {});
-  if (players.length < 3) {
+  const assignment = roundRoles(players, { humanOnly: !state.isPublic });
+  if (!assignment) {
     await update(roomRef(), { isShuffling: false });
     return;
   }
-  const rolePool = roundRoles(players.length);
   const updates = { result: null, isShuffling: false, guessTimedOut: false, roundStartedAt: serverTimestamp() };
-  shuffled(players).forEach((player, index) => { updates[`players/${player.id}/role`] = rolePool[index]; });
+  assignment.players.forEach((player, index) => { updates[`players/${player.id}/role`] = assignment.roles[index]; });
   await update(roomRef(), updates);
 }
 async function manualReshuffle() {
@@ -571,25 +682,66 @@ async function endGame() {
   if (!confirm("End this game and show the final scores?")) return;
   const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
   const winner = sorted[0];
-  await update(roomRef(), { gameStarted: false, startingGame: false, result: "🏁 Final scores are ready.", winner: winner ? { id: winner.id, name: winner.name || "Unnamed player", score: Number(winner.score || 0) } : null });
+  await update(roomRef(), { gameStarted: false, startingGame: false, result: "🏁 Final scores are ready.", winner: winner ? { id: winner.id, name: displayName(winner), score: Number(winner.score || 0) } : null });
 }
 async function leaveRoom(ask = true) {
   if (ask && !confirm("Are you sure you want to leave this room?")) return;
   if (state.roomCode) {
+    const departingPlayerId = state.playerId;
+    const targetRoomRef = roomRef();
     try {
-      await update(roomRef(`players/${state.playerId}`), { isOnline: false, lastSeen: serverTimestamp() });
-      await remove(roomRef(`players/${state.playerId}`));
+      const currentSnapshot = await get(targetRoomRef);
+      const knownRoom = currentSnapshot.val();
+      await runTransaction(targetRoomRef, (currentRoom) => {
+        const seedRoom = currentRoom && typeof currentRoom === "object"
+          ? currentRoom
+          : (knownRoom && typeof knownRoom === "object" ? knownRoom : null);
+        if (!seedRoom) return;
+        const room = { ...seedRoom };
+        const players = { ...(room.players || {}) };
+        if (!players[departingPlayerId]) return room;
+
+        const wasHost = room.host === departingPlayerId;
+        delete players[departingPlayerId];
+        room.quitPlayers = { ...(room.quitPlayers || {}), [departingPlayerId]: true };
+
+        const humanPlayers = Object.entries(players).filter(([, player]) => !isBotPlayer({ ...(player || {}) }));
+        if (!humanPlayers.length) return null;
+
+        const currentHost = players[room.host];
+        if (wasHost || !currentHost || isBotPlayer({ ...(currentHost || {}), id: room.host })) {
+          room.host = humanPlayers[0][0];
+        }
+
+        // A private match cannot continue without both real roles. Return the
+        // remaining users to the lobby instead of leaving a stale Police or
+        // Thief card on screen after somebody quits.
+        if (room.gameStarted === true && room.isPublic !== true && humanPlayers.length < 2) {
+          room.gameStarted = false;
+          room.startingGame = false;
+          room.startingGameAt = null;
+          room.isShuffling = false;
+          room.guessTimedOut = false;
+          room.result = "⚠️ A player left. At least 2 real players are required. The lobby is open.";
+          room.winner = null;
+          Object.entries(players).forEach(([id, player]) => {
+            players[id] = { ...(player || {}), role: "", score: 0, isReady: false };
+          });
+        }
+        room.players = players;
+        return room;
+      });
     } catch (_) {}
   }
   closeSubscriptions(); localStorage.removeItem("lastRoom"); state.roomCode = ""; state.view = "home"; state.players = {}; render();
 }
 async function sendMessage(message) {
   const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
-  const sender = me()?.name?.trim() || "Unnamed player";
+  const sender = displayName(me());
   await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
 }
 async function sendReaction(emoji) {
-  const sender = me()?.name?.trim() || "Player";
+  const sender = displayName(me());
   const reactionRef = push(roomRef("reactions"));
   state.reactionKeys.add(reactionRef.key);
   await set(reactionRef, { emoji, sender, timestamp: serverTimestamp() });
@@ -597,7 +749,7 @@ async function sendReaction(emoji) {
 }
 async function sendAudioSticker(sticker) {
   if (!sticker || !state.roomCode) return;
-  const sender = me()?.name?.trim() || "Player";
+  const sender = displayName(me());
   const reactionRef = push(roomRef("reactions"));
   state.reactionKeys.add(reactionRef.key);
   const reaction = {
@@ -651,7 +803,9 @@ function showAudioSticker(reaction, sender) {
   setTimeout(() => bubble.remove(), 5500);
 }
 function shareRoom() {
-  const link = `${location.origin}${location.pathname.replace(/\/$/, "")}/${state.roomCode}`;
+  // GitHub Pages does not rewrite /room_xxx paths to index.html. Use a query
+  // link so shared room URLs work on both GitHub Pages and Netlify.
+  const link = `${location.origin}${location.pathname}?room=${encodeURIComponent(state.roomCode)}`;
   const text = `🎮 Join my Police • Thief game room!\nRoom Code: ${state.roomCode}\n${link}`;
   if (navigator.share) navigator.share({ title: "Police • Thief", text, url: link }).catch(() => {}); else { navigator.clipboard?.writeText(text); notify("Room link copied.", "success"); }
 }
@@ -681,7 +835,8 @@ function homeView() {
 function lobbyView() {
   const list = playerList(); const current = me() || {}; const readyCount = list.filter((player) => player.isReady).length; const everyoneReady = list.length > 0 && readyCount === list.length;
   const name = escapeHTML(current.name || localStorage.getItem("playerName") || "");
-  return `<section class="panel hero-panel"><span class="hero-icon">${materialIcon("groups")}</span><div><strong>Lobby</strong><span>Add your name and get ready when everyone is in.</span></div></section>
+  const roomRule = state.isPublic ? "Random rooms may include bot players." : "Two real users are required: one Police and one Thief.";
+  return `<section class="panel hero-panel"><span class="hero-icon">${materialIcon("groups")}</span><div><strong>Lobby</strong><span>${roomRule}</span></div></section>
     <section class="panel name-panel"><div class="panel-title">Set up your player</div><p class="panel-subtitle">Choose a name your friends will recognize.</p><label class="field"><span class="field-icon">${materialIcon("person")}</span><input id="player-name" value="${name}" placeholder="e.g. Alex" maxlength="24" autocomplete="nickname"></label></section>
     ${isHost() ? `<section class="panel score-panel"><div class="score-head"><div class="panel-title"><span class="accent">${materialIcon("flag")}</span> Game target</div><span class="score-pill">${state.maxScore} pts</span></div><p class="panel-subtitle">The first player to reach this score wins.</p><label class="field"><span class="field-icon">${materialIcon("speed")}</span><input id="max-score" type="number" min="2000" step="100" value="${state.maxScore}" aria-label="Maximum score"></label></section>` : ""}
     <section class="panel"><div class="ready-head"><div class="panel-title"><span style="color:var(--green)">${materialIcon("check_circle")}</span> Ready check</div><span class="ready-count">${readyCount}/${list.length}</span></div><p class="ready-copy">${current.isReady ? (everyoneReady ? "Everyone is ready. The host can start the game." : "You are ready. Waiting for the others.") : "Tap ready when you are set to play."}</p><div class="button-row"><button class="button ${current.isReady ? "green" : "primary"}" data-action="ready">${materialIcon("check")} <span>${current.isReady ? (isHost() ? "Waiting for others…" : "Ready") : "Ready"}</span></button>${everyoneReady ? `<button class="button green" data-action="start" ${!isHost() ? "disabled" : ""}>${materialIcon("play_arrow")} <span>${state.startingGame ? "Starting game…" : "Start game"}</span></button>` : ""}</div></section>
@@ -689,27 +844,32 @@ function lobbyView() {
 }
 function playerRow(player) {
   const isMe = player.id === state.playerId; const canRemove = isHost() && !player.isReady && !isMe && !state.gameStarted;
-  return `<div class="player-row"><div class="player-avatar ${player.isReady ? "ready" : ""}">${player.isReady ? materialIcon("check") : initials(player.name)}</div><div class="player-info"><div class="player-name">${escapeHTML(player.name || "(No Name)")}${isMe ? " · You" : ""}</div><div class="player-status ${player.isReady ? "ready" : ""}">${player.isReady ? "Ready to play" : "Not ready yet"}</div></div>${canRemove ? `<button class="mini-button" data-action="remove-player" data-player-id="${player.id}" title="Remove player">${materialIcon("person_remove")}</button>` : `<span class="material-symbols-rounded" aria-hidden="true">chevron_right</span>`}</div>`;
+  const name = displayName(player);
+  return `<div class="player-row"><div class="player-avatar ${player.isReady ? "ready" : ""}">${player.isReady ? materialIcon("check") : initials(name)}</div><div class="player-info"><div class="player-name">${escapeHTML(name)}${isMe ? " · You" : ""}</div><div class="player-status ${player.isReady ? "ready" : ""}">${player.isReady ? "Ready to play" : "Not ready yet"}</div></div>${canRemove ? `<button class="mini-button" data-action="remove-player" data-player-id="${player.id}" title="Remove player">${materialIcon("person_remove")}</button>` : `<span class="material-symbols-rounded" aria-hidden="true">chevron_right</span>`}</div>`;
 }
+function roleSyncView() { return `<section class="shuffle-card"><span class="shuffle-icon">${materialIcon("sync")}</span><h2>Preparing the round…</h2><p>Your role and the player list are syncing. Please wait a moment.</p><span class="spinner dark-spinner"></span></section>`; }
 function gameView() {
   const current = me() || {}; const all = playerList(); const police = all.find((player) => player.role === "Police"); const targets = all.filter((player) => player.id !== state.playerId && player.role);
-  const role = current.role || "Assigning role…"; const isFinal = state.result?.startsWith("🏁");
+  const isFinal = isFinalResult();
+  const rolesReady = Boolean(current.role) && all.length > 0 && all.every((player) => player.role) && Boolean(police);
+  if (!isFinal && !rolesReady) return roleSyncView();
+  const role = current.role;
   return `${isFinal ? finalCard() : `<div class="game-card"><div class="role-card"><div class="role-icon">${materialIcon("admin_panel_settings")}</div><div><div class="overline">Your role</div><div class="role-name">${escapeHTML(roleMalayalam[current.role] || role)}</div><div class="role-en">${escapeHTML(current.role || "The first round is starting")}</div></div><span class="lock">${materialIcon("lock")}</span></div></div>
-    ${current.role === "Police" ? `<div class="timer-card"><div class="timer-head">${materialIcon("timer")} <span>Time to make your guess</span><span class="timer-value">${state.timer}s</span></div><div class="progress"><span style="width:${(state.timer / 60) * 100}%"></span></div></div><div class="guess-title"><span>${materialIcon("search")}</span><div><strong>Find the thief</strong><small>Choose the player you think is the thief.</small></div></div><div class="guess-list">${targets.map((player, index) => `<button class="guess-card" data-action="guess" data-player-id="${player.id}" ${state.result ? "disabled" : ""}><span class="number">${index + 1}</span><span class="player-info"><span class="player-name">${escapeHTML(player.name || "Unnamed player")}</span><span class="player-status ${player.isOnline ? "ready" : ""}">${player.isOnline ? "Online · ready to be guessed" : "Offline"}</span></span><span class="guess-action">${materialIcon("search")}</span></button>`).join("")}</div>` : `<div class="police-card"><span style="font-size:28px">${materialIcon("local_police")}</span><div><span>The police is</span><strong>${escapeHTML(police?.name || "Assigning police…")}</strong><span>Stay sharp and watch the table.</span></div></div>`}
+    ${current.role === "Police" ? `<div class="timer-card"><div class="timer-head">${materialIcon("timer")} <span>Time to make your guess</span><span class="timer-value">${state.timer}s</span></div><div class="progress"><span style="width:${(state.timer / 60) * 100}%"></span></div></div><div class="guess-title"><span>${materialIcon("search")}</span><div><strong>Find the thief</strong><small>Choose the player you think is the thief.</small></div></div><div class="guess-list">${targets.map((player, index) => `<button class="guess-card" data-action="guess" data-player-id="${player.id}" ${state.result ? "disabled" : ""}><span class="number">${index + 1}</span><span class="player-info"><span class="player-name">${escapeHTML(displayName(player, `Player ${index + 1}`))}</span><span class="player-status ${player.isOnline ? "ready" : ""}">${player.isOnline ? "Online · ready to be guessed" : "Offline"}</span></span><span class="guess-action">${materialIcon("search")}</span></button>`).join("")}</div>` : `<div class="police-card"><span style="font-size:28px">${materialIcon("local_police")}</span><div><span>The police is</span><strong>${escapeHTML(displayName(police))}</strong><span>Stay sharp and watch the table.</span></div></div>`}
     ${state.result && !isFinal ? `<div class="result-card"><span class="result-icon">${state.result.startsWith("✅") ? "✓" : "!"}</span><span>${escapeHTML(state.result)}</span></div>` : ""}
     ${scoreboard()}${isHost() ? hostControls() : ""}`}`;
 }
-function scoreboard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); return `<section class="panel scoreboard"><div class="scoreboard-head"><div class="panel-title">Scoreboard</div><button class="icon-button" data-action="scoreboard">${materialIcon(state.scoreboardOpen ? "keyboard_arrow_up" : "keyboard_arrow_down")}</button></div>${state.scoreboardOpen ? `<div class="scoreboard-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${player.isOnline ? "Online" : "Offline"} · ${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : ""}</section>`; }
+function scoreboard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); return `<section class="panel scoreboard"><div class="scoreboard-head"><div class="panel-title">Scoreboard</div><button class="icon-button" data-action="scoreboard">${materialIcon(state.scoreboardOpen ? "keyboard_arrow_up" : "keyboard_arrow_down")}</button></div>${state.scoreboardOpen ? `<div class="scoreboard-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(displayName(player, `Player ${index + 1}`))}</strong><small>${player.isOnline ? "Online" : "Offline"} · ${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : ""}</section>`; }
 function hostControls() {
   const policeMissing = !playerList().some((player) => player.role === "Police");
   const reshuffleReason = policeMissing ? "The Police role is still unavailable." : "The police did not choose a thief in time.";
   const canReshuffle = state.gameStarted && !state.result && !state.isShuffling && (policeMissing || state.timer <= 0);
   return `<section class="host-card"><div class="panel-title">${materialIcon("settings")} Host controls</div><div class="stack">${canReshuffle ? `<div class="reshuffle-notice">${escapeHTML(reshuffleReason)}</div><button class="button purple" data-action="reshuffle">${materialIcon("shuffle")} <span>Reshuffle roles</span></button>` : ""}<button class="button coral" data-action="end-game">${materialIcon("stop_circle")} <span>${state.result?.startsWith("🏁") ? "End room" : "End game and show scores"}</span></button>${state.result?.startsWith("🏁") ? `<button class="button outline" data-action="restart">${materialIcon("replay")} <span>Play another round</span></button>` : ""}</div></section>`;
 }
-function finalCard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); const winner = sorted[0]; return `<section class="panel final-card"><div class="panel-title">🏆 <span>Final scores</span></div>${winner ? `<div class="winner"><span class="winner-icon">★</span><span class="winner-name">${escapeHTML(winner.name || "Unnamed player")}</span><span class="winner-score">${Number(winner.score || 0)}</span></div><div class="final-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(player.name || "Unnamed player")}</strong><small>${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : `<p>Final scores are ready.</p>`}</section>`; }
+function finalCard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); const winner = sorted[0]; return `<section class="panel final-card"><div class="panel-title">🏆 <span>Final scores</span></div>${winner ? `<div class="winner"><span class="winner-icon">★</span><span class="winner-name">${escapeHTML(displayName(winner))}</span><span class="winner-score">${Number(winner.score || 0)}</span></div><div class="final-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(displayName(player, `Player ${index + 1}`))}</strong><small>${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : `<p>Final scores are ready.</p>`}${isHost() ? `<div class="stack final-actions"><button class="button green" data-action="restart">${materialIcon("replay")} <span>Restart game</span></button></div>` : `<p class="final-waiting">Final scores are ready. Waiting for the host to restart.</p>`}</section>`; }
 function shufflingView() { return `<section class="shuffle-card"><span class="shuffle-icon">${materialIcon("shuffle")}</span><h2>Roles are shuffling…</h2><p>Please wait while Police and Thief are reassigned for the next round.</p><span class="spinner dark-spinner"></span></section>`; }
 function chatDock() { const sorted = Object.values(state.messages || {}).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)).slice(-3); return `${state.chatOpen ? `<div class="chat-box"><div class="chat-head">${materialIcon("forum")} <span>Live chat</span><button class="icon-button" data-action="chat-close">${materialIcon("close")}</button></div><div class="messages">${sorted.length ? sorted.map((message) => `<div class="message"><strong>${escapeHTML(message.sender)}:</strong> ${escapeHTML(message.message)}</div>`).join("") : `<span class="helper">No messages yet. Say hello!</span>`}</div><form class="chat-form" data-form="chat"><input name="message" placeholder="Say something…" maxlength="160" autocomplete="off"><button>${materialIcon("send")}</button></form></div>` : `<button class="chat-preview" data-action="chat-open">${materialIcon("forum")} <span>Show messages</span></button>`}<nav class="dock"><button class="dock-item" data-action="chat-open"><span class="dock-icon message-icon">${materialIcon(state.chatOpen ? "chat_bubble" : "mark_chat_unread")}</span><span class="dock-label">Messages</span></button><button class="dock-item" data-action="emoji"><span class="dock-icon reaction-icon">${materialIcon("emoji_emotions")}</span><span class="dock-label">React</span></button><button class="dock-item" data-action="mic"><span class="dock-icon mic-icon ${audioState.mic ? "" : "is-off"}">${materialIcon(audioState.mic ? "mic" : "mic_off")}</span><span class="dock-label">${audioState.mic ? "Mute" : "Unmute"}</span></button><button class="dock-item" data-action="sound"><span class="dock-icon sound-icon ${audioState.speaker ? "" : "is-off"}">${materialIcon(audioState.speaker ? "volume_up" : "volume_off")}</span><span class="dock-label">${audioState.speaker ? "Sound" : "Muted"}</span></button><button class="dock-item" data-action="speaker"><span class="dock-icon speaker-icon">${materialIcon("phone_in_talk")}</span><span class="dock-label">Speaker</span></button></nav>`; }
-function roomView() { const content = state.gameStarted ? (state.isShuffling ? shufflingView() : gameView()) : (state.result?.startsWith("🏁") ? finalCard() : lobbyView()); return `<main class="room-app"><header class="room-header"><div class="room-title">Room: ${escapeHTML(state.roomCode)}</div><button class="icon-button" data-action="share" title="Share room">${materialIcon("share")}</button><button class="icon-button exit-button" data-action="leave" title="Quit room">${materialIcon("logout")}</button></header><div class="room-main">${content}</div>${chatDock()}</main>`; }
+function roomView() { const content = state.gameStarted ? (state.isShuffling ? shufflingView() : gameView()) : (isFinalResult() ? finalCard() : lobbyView()); return `<main class="room-app"><header class="room-header"><div class="room-title">Room: ${escapeHTML(state.roomCode)}</div><button class="icon-button" data-action="share" title="Share room">${materialIcon("share")}</button><button class="icon-button exit-button" data-action="leave" title="Quit room">${materialIcon("logout")}</button></header><div class="room-main">${content}</div>${chatDock()}</main>`; }
 function render() { document.documentElement.classList.toggle("dark", state.theme === "dark"); $("#app").innerHTML = state.view === "home" ? homeView() : roomView(); bindEvents(); }
 
 function bindEvents() {
@@ -718,7 +878,7 @@ function bindEvents() {
     if (action === "appearance") return showAppearance(); if (action === "close-modal") return closeModal(); if (action === "join") return joinRoom($("#room-code")?.value || ""); if (action === "create") return createRoom(); if (action === "random") return joinRandomRoom();
     if (action === "tutorial") return window.open("https://www.youtube.com/watch?v=QovcaTYNLlE", "_blank", "noopener"); if (action === "open-app") return openApp(); if (action === "ready") return markReady(); if (action === "start") return startGame(); if (action === "remove-player") return removePlayer(element.dataset.playerId);
     if (action === "share") return shareRoom(); if (action === "leave") return leaveRoom(); if (action === "scoreboard") { state.scoreboardOpen = !state.scoreboardOpen; return render(); }
-    if (action === "guess") return guess(element.dataset.playerId); if (action === "reshuffle") return manualReshuffle(); if (action === "end-game") return endGame(); if (action === "restart") return restartGame(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
+    if (action === "guess") return guess(element.dataset.playerId); if (action === "reshuffle") return manualReshuffle(); if (action === "end-game") return endGame(); if (action === "restart") return showRestartModal(); if (action === "chat-open") { state.chatOpen = true; return render(); } if (action === "chat-close") { state.chatOpen = false; return render(); }
     if (action === "emoji") return showEmojiPicker(); if (action === "mic") return initAudio(); if (action === "sound") return toggleSound(); if (action === "speaker") return enableSound();
   }));
   document.querySelectorAll("[data-theme]").forEach((button) => button.addEventListener("click", () => { setTheme(button.dataset.theme); closeModal(); }));
@@ -745,8 +905,12 @@ window.addEventListener("online", () => state.roomCode && updatePresence(true));
 document.addEventListener("visibilitychange", () => state.roomCode && updatePresence(!document.hidden));
 
 async function restoreRoom() {
-  const pathRoom = location.pathname.split("/").filter(Boolean).pop()?.toUpperCase();
-  if (pathRoom && /^ROOM\d{4}$/.test(pathRoom)) {
+  const queryRoom = new URLSearchParams(location.search).get("room") || "";
+  const rawPathRoom = queryRoom || decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
+  const pathRoom = rawPathRoom.toLowerCase().startsWith("room_")
+    ? `room_${rawPathRoom.slice(5).replace(/\D/g, "")}`
+    : rawPathRoom.toUpperCase();
+  if (pathRoom && (/^ROOM\d{4}$/.test(pathRoom) || /^room_\d+$/.test(pathRoom))) {
     await joinRoom(pathRoom);
     return;
   }

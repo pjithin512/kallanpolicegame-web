@@ -84,6 +84,7 @@ h1, h2, h3, p { margin: 0; } h1, h2, h3 { font-family: "Space Grotesk", sans-ser
 .final-card { color: #fff; background: linear-gradient(135deg, var(--navy), var(--navy-2)); border: 0; } .winner { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
 .winner-icon { color: var(--gold); font-size: 30px; } .winner-name { flex: 1; font: 900 22px "Space Grotesk", sans-serif; } .winner-score { color: var(--gold); font: 900 20px "Space Grotesk", sans-serif; }
 .final-list { display: grid; gap: 3px; margin-top: 12px; padding-top: 9px; border-top: 1px solid rgba(184,195,205,.3); } .final-card .score-line small { color: #b8c3cd; }
+.final-actions { margin-top: 18px; } .final-waiting { margin-top: 16px; color: #b8c3cd; font-size: 12px; }
 .final-card .rank { width: 22px; height: 22px; color: var(--gold); background: transparent; }
 .dock { position: fixed; left: 50%; bottom: 12px; z-index: 10; width: min(100% - 32px, 688px); padding: 8px; display: flex; transform: translateX(-50%); color: #e9eef1; background: var(--navy); border-radius: 24px; box-shadow: 0 12px 28px rgba(14,27,42,.2); }
 .dock-item { min-width: 0; flex: 1; padding: 4px 2px; display: grid; justify-items: center; gap: 3px; color: inherit; background: transparent; border: 0; border-radius: 16px; font-size: 10px; font-weight: 800; }
@@ -112,10 +113,10 @@ h1, h2, h3, p { margin: 0; } h1, h2, h3 { font-family: "Space Grotesk", sans-ser
 .sticker-button img { width: 42px; height: 42px; object-fit: cover; border-radius: 9px; background: var(--surface); }
 .sticker-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 800; }
 .sticker-button b { color: var(--green); font-size: 13px; }
-.toast-region { position: fixed; top: max(14px, env(safe-area-inset-top)); left: 50%; z-index: 1000; width: min(100% - 32px, 520px); transform: translateX(-50%); display: grid; gap: 8px; pointer-events: none; visibility: visible; opacity: 1; }
-.toast { min-height: 48px; padding: 13px 16px; display: flex; gap: 10px; align-items: flex-start; color: #fff; background: var(--navy); border-radius: 16px; box-shadow: 0 10px 24px rgba(14,27,42,.25); font-weight: 700; animation: toast-in .2s ease; visibility: visible; opacity: 1; }
+.toast-region { position: fixed; top: 16px; top: max(16px, env(safe-area-inset-top, 0px)); left: 50%; z-index: 10000; width: min(calc(100% - 32px), 520px); transform: translateX(-50%); display: grid; gap: 8px; pointer-events: none; visibility: visible; opacity: 1; isolation: isolate; }
+.toast { min-height: 48px; padding: 13px 16px; display: flex; gap: 10px; align-items: flex-start; color: #fff; background: #000; border-radius: 16px; box-shadow: 0 10px 24px rgba(14,27,42,.25); font-weight: 700; animation: toast-in .2s ease; visibility: visible; opacity: 1; overflow-wrap: anywhere; }
 .toast-copy { white-space: pre-line; }
-.toast.error { background: #751e1e; } .toast.success { background: var(--green); } .reaction { position: fixed; left: 50%; top: 25%; z-index: 20; display: grid; justify-items: center; animation: float-up 2.5s ease forwards; pointer-events: none; }
+.toast.error { background: #751e1e; } .toast.success { background: var(--green); } .toast.message { background: #000; } .reaction { position: fixed; left: 50%; top: 25%; z-index: 20; display: grid; justify-items: center; animation: float-up 2.5s ease forwards; pointer-events: none; }
 .reaction-emoji { font-size: 54px; filter: drop-shadow(0 5px 8px rgba(0,0,0,.18)); } .reaction small { color: var(--navy); background: var(--surface); padding: 3px 8px; border-radius: 9px; font-weight: 800; }
 .audio-reaction { pointer-events: auto; animation-name: audio-float-up; }
 .audio-reaction-card { width: min(88vw, 310px); padding: 10px; display: flex; align-items: center; gap: 10px; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 17px; box-shadow: 0 10px 25px rgba(14,27,42,.2); }
