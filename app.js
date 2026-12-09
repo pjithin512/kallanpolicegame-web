@@ -1,7 +1,7 @@
 import {
   db, ref, get, set, update, remove, push, onValue, onChildAdded,
   onDisconnect, serverTimestamp, runTransaction
-} from "./supabase_adapter.js";
+} from "./oracle_adapter.js";
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const escapeHTML = (value = "") => String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
 const now = () => Date.now();
