@@ -15,7 +15,7 @@ const state = {
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
   timer: 60, timerInterval: null, roundStartedAt: null, busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
 };
-const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
+const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false, lastError: "" };
 localStorage.setItem("playerId", state.playerId);
 
 function materialIcon(name, className = "") {
@@ -167,6 +167,17 @@ function showModal(content) {
 }
 function closeModal() { $("#modal-root").innerHTML = ""; }
 
+function reportAudioError(error) {
+  console.error("Room audio error", error);
+  const message = error?.name === "NotAllowedError"
+    ? "Room sound is blocked. Tap Sound to enable playback."
+    : "Room audio could not connect. Tap Unmute to retry.";
+  if (audioState.lastError === message) return;
+  audioState.lastError = message;
+  notify(message, "error");
+  setTimeout(() => { if (audioState.lastError === message) audioState.lastError = ""; }, 4500);
+}
+
 async function showAppearance() {
   showModal(`<div class="modal-head"><div><h2>Appearance</h2><p class="helper">Choose how Police • Thief looks on your device.</p></div><button class="icon-button" data-action="close-modal">×</button></div><div class="stack">
     <button class="theme-choice ${state.theme === "light" ? "active" : ""}" data-theme="light"><span>☀️ <strong>Light mode</strong><small>Bright and warm</small></span><b></b></button>
@@ -195,7 +206,7 @@ async function initAudio() {
     audioState.subscriptions.push(onValue(peersRef, (snapshot) => {
       const peerIds = new Set(Object.keys(snapshot.val() || {}).filter((peerId) => peerId !== audioState.id));
       peerIds.forEach((peerId) => {
-        ensurePeer(peerId, audioState.id < peerId).catch(() => {});
+        ensurePeer(peerId, audioState.id < peerId).catch(reportAudioError);
       });
       audioState.peers.forEach((peer, peerId) => { if (!peerIds.has(peerId)) removePeer(peerId); });
     }));
@@ -208,7 +219,7 @@ async function initAudio() {
         const signalKey = `${peerId}/${signalSnapshot.key}`;
         if (audioState.seenSignals.has(signalKey)) return;
         audioState.seenSignals.add(signalKey);
-        handleSignal(peerId, signalSnapshot.val()).catch(() => {});
+        handleSignal(peerId, signalSnapshot.val()).catch(reportAudioError);
       }));
     }));
     notify("Microphone connected. You joined room audio.", "success");
@@ -230,8 +241,8 @@ async function ensurePeer(peerId, shouldOffer = false) {
   peer.ontrack = (event) => {
     let audio = document.querySelector(`audio[data-peer-audio="${peerId}"]`);
     if (!audio) { audio = document.createElement("audio"); audio.dataset.peerAudio = peerId; audio.autoplay = true; audio.playsInline = true; document.body.append(audio); }
-    audio.srcObject = event.streams[0]; audio.muted = !audioState.speaker;
-    if (audioState.speaker) audio.play().catch(() => {});
+    audio.srcObject = event.streams[0] || new MediaStream([event.track]); audio.muted = !audioState.speaker;
+    if (audioState.speaker) audio.play().catch((error) => { audio.dataset.needsPlay = "true"; reportAudioError(error); });
   };
   peer.onconnectionstatechange = () => { if (["failed", "closed"].includes(peer.connectionState)) removePeer(peerId); };
   if (shouldOffer) {
@@ -279,10 +290,10 @@ function stopAudio() {
   audioState.peers.forEach((peer) => peer.close()); audioState.peers.clear(); audioState.stream?.getTracks().forEach((track) => track.stop());
   document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => audio.remove());
   if (state.roomCode && audioState.initialized) remove(ref(db, `rooms/${state.roomCode}/users/${audioState.id}`)).catch(() => {});
-  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.seenSignals.clear(); audioState.pendingCandidates.clear(); audioState.makingOffers.clear();
+  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.lastError = ""; audioState.seenSignals.clear(); audioState.pendingCandidates.clear(); audioState.makingOffers.clear();
 }
-function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; if (audioState.speaker) audio.play().catch(() => {}); }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
-function enableSound() { audioState.speaker = true; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = false; audio.play().catch(() => {}); }); notify("Room audio on.", "success"); render(); }
+function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; if (audioState.speaker) audio.play().catch(reportAudioError); }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
+function enableSound() { audioState.speaker = true; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = false; audio.play().catch(reportAudioError); }); notify("Room audio on.", "success"); render(); }
 
 async function createRoom() {
   if (state.busy) return;
@@ -738,14 +749,27 @@ async function leaveRoom(ask = true) {
 async function sendMessage(message) {
   const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
   const sender = displayName(me());
-  await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
+  try {
+    await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
+    return true;
+  } catch (error) {
+    console.error("Message send failed", error);
+    notify("Could not send the message. Check your connection and try again.", "error");
+    return false;
+  }
 }
 async function sendReaction(emoji) {
   const sender = displayName(me());
   const reactionRef = push(roomRef("reactions"));
   state.reactionKeys.add(reactionRef.key);
-  await set(reactionRef, { emoji, sender, timestamp: serverTimestamp() });
-  showReaction(emoji, sender);
+  try {
+    await set(reactionRef, { emoji, sender, timestamp: serverTimestamp() });
+    showReaction(emoji, sender);
+  } catch (error) {
+    state.reactionKeys.delete(reactionRef.key);
+    console.error("Reaction send failed", error);
+    notify("Could not send the reaction. Check your connection and try again.", "error");
+  }
 }
 async function sendAudioSticker(sticker) {
   if (!sticker || !state.roomCode) return;
@@ -890,7 +914,7 @@ function bindEvents() {
   });
   $("#room-code")?.addEventListener("keydown", (event) => { if (event.key === "Enter") joinRoom(event.target.value); });
   $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
-  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
+  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; if (await sendMessage(form.message.value)) form.reset(); });
 }
 async function showEmojiPicker() {
   await loadAudioStickerCatalog();
@@ -900,7 +924,8 @@ async function showEmojiPicker() {
   document.querySelectorAll("[data-sticker-index]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendAudioSticker(audioStickers[Number(button.dataset.stickerIndex)]); }));
 }
 
-window.addEventListener("beforeunload", () => updatePresence(false));
+window.addEventListener("beforeunload", () => { updatePresence(false); stopAudio(); });
+window.addEventListener("pagehide", () => stopAudio());
 window.addEventListener("online", () => state.roomCode && updatePresence(true));
 document.addEventListener("visibilitychange", () => state.roomCode && updatePresence(!document.hidden));
 

@@ -67,14 +67,32 @@ async function readPath(path, orderBy = null, endAt = null) {
   }
   return clone(value);
 }
-async function upsert(code, data) {
-  const { error } = await client.from("rooms").upsert({ code, data: clone(resolve(data || {})), updated_at: new Date().toISOString() }, { onConflict: "code" });
-  if (error) throw error;
-  notify(code);
-}
 const localListeners = new Map();
 function notify(code) { (localListeners.get(code) || []).forEach((listener) => listener()); (localListeners.get("*") || []).forEach((listener) => listener()); }
 function addLocal(code, listener) { const listeners = localListeners.get(code) || []; listeners.push(listener); localListeners.set(code, listeners); return () => localListeners.set(code, listeners.filter((item) => item !== listener)); }
+async function mutateRoom(code, mutate) {
+  let lastError;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const current = await row(code);
+    const next = mutate(current?.data);
+    const payload = { code, data: clone(resolve(next || {})), updated_at: new Date().toISOString() };
+    try {
+      if (!current) {
+        const { data, error } = await client.from("rooms").insert(payload).select("code");
+        if (error) throw error;
+        if (data?.length) { notify(code); return; }
+      } else {
+        const changed = await client.from("rooms").update({ data: payload.data, updated_at: payload.updated_at })
+          .eq("code", code).eq("updated_at", current.updated_at).select("code");
+        if (changed.data?.length) { notify(code); return; }
+        if (changed.error) throw changed.error;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("Room update conflicted too many times.");
+}
 async function transaction(path, callback) {
   const code = roomCode(path);
   for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -122,19 +140,27 @@ export const ref = (_db, path = "") => new Reference(path);
 export const get = async (reference) => new Snapshot(reference.path, await readPath(reference.path, reference.orderBy, reference.end));
 export const set = async (reference, value) => {
   if (dataPath(reference.path).length === 0 && value == null) {
-    const { error } = await client.from("rooms").delete().eq("code", roomCode(reference.path));
-    if (error) throw error;
-    notify(roomCode(reference.path));
+    const code = roomCode(reference.path);
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const current = await row(code);
+      if (!current) return;
+      const deleted = await client.from("rooms").delete().eq("code", code).eq("updated_at", current.updated_at).select("code");
+      if (deleted.error) throw deleted.error;
+      if (deleted.data?.length) { notify(code); return; }
+    }
+    throw new Error("Room deletion conflicted too many times.");
     return;
   }
-  const current = await row(roomCode(reference.path));
-  await upsert(roomCode(reference.path), write(current?.data, dataPath(reference.path), value));
+  const code = roomCode(reference.path);
+  await mutateRoom(code, (current) => write(current, dataPath(reference.path), value));
 };
 export const update = async (reference, values) => {
-  const current = await row(roomCode(reference.path));
-  let data = current?.data;
-  Object.entries(values).forEach(([path, value]) => { data = write(data, [...dataPath(reference.path), ...parts(path)], value); });
-  await upsert(roomCode(reference.path), data);
+  const code = roomCode(reference.path);
+  await mutateRoom(code, (current) => {
+    let data = current;
+    Object.entries(values).forEach(([path, value]) => { data = write(data, [...dataPath(reference.path), ...parts(path)], value); });
+    return data;
+  });
 };
 export const remove = (reference) => set(reference, null);
 export const push = (reference) => reference.push();
