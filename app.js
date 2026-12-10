@@ -1,6 +1,6 @@
 import {
   db, ref, get, set, update, remove, push, onValue, onChildAdded,
-  onDisconnect, serverTimestamp, runTransaction
+  onDisconnect, serverTimestamp, runTransaction, joinRandomRoom as claimRandomRoom
 } from "./oracle_adapter.js";
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const escapeHTML = (value = "") => String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
@@ -13,9 +13,9 @@ const state = {
   isPublic: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
-  timer: 60, timerInterval: null, roundStartedAt: null, busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
+  timer: 60, timerInterval: null, roundStartedAt: null, botTurnTimer: null, queuedBotRoundKey: "", busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
 };
-const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false, lastError: "" };
+const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), connectionAttempts: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), signalQueues: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
 
 function materialIcon(name, className = "") {
@@ -159,6 +159,9 @@ function closeSubscriptions() {
   state.unsubscribers.forEach((unsubscribe) => unsubscribe?.());
   state.unsubscribers = [];
   clearInterval(state.timerInterval);
+  clearTimeout(state.botTurnTimer);
+  state.botTurnTimer = null;
+  state.queuedBotRoundKey = "";
   stopAudio();
 }
 function showModal(content) {
@@ -166,17 +169,6 @@ function showModal(content) {
   $(".modal-backdrop").addEventListener("click", (event) => { if (event.target.dataset.closeModal !== undefined) closeModal(); });
 }
 function closeModal() { $("#modal-root").innerHTML = ""; }
-
-function reportAudioError(error) {
-  console.error("Room audio error", error);
-  const message = error?.name === "NotAllowedError"
-    ? "Room sound is blocked. Tap Sound to enable playback."
-    : "Room audio could not connect. Tap Unmute to retry.";
-  if (audioState.lastError === message) return;
-  audioState.lastError = message;
-  notify(message, "error");
-  setTimeout(() => { if (audioState.lastError === message) audioState.lastError = ""; }, 4500);
-}
 
 async function showAppearance() {
   showModal(`<div class="modal-head"><div><h2>Appearance</h2><p class="helper">Choose how Police • Thief looks on your device.</p></div><button class="icon-button" data-action="close-modal">×</button></div><div class="stack">
@@ -206,7 +198,7 @@ async function initAudio() {
     audioState.subscriptions.push(onValue(peersRef, (snapshot) => {
       const peerIds = new Set(Object.keys(snapshot.val() || {}).filter((peerId) => peerId !== audioState.id));
       peerIds.forEach((peerId) => {
-        ensurePeer(peerId, audioState.id < peerId).catch(reportAudioError);
+        ensurePeer(peerId, audioState.id < peerId).catch(() => {});
       });
       audioState.peers.forEach((peer, peerId) => { if (!peerIds.has(peerId)) removePeer(peerId); });
     }));
@@ -219,7 +211,7 @@ async function initAudio() {
         const signalKey = `${peerId}/${signalSnapshot.key}`;
         if (audioState.seenSignals.has(signalKey)) return;
         audioState.seenSignals.add(signalKey);
-        handleSignal(peerId, signalSnapshot.val()).catch(reportAudioError);
+        queueSignal(peerId, signalSnapshot.val());
       }));
     }));
     notify("Microphone connected. You joined room audio.", "success");
@@ -232,32 +224,52 @@ async function initAudio() {
 }
 async function ensurePeer(peerId, shouldOffer = false) {
   if (audioState.peers.has(peerId) || !audioState.stream) return audioState.peers.get(peerId);
-  const peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
-  audioState.peers.set(peerId, peer);
-  audioState.pendingCandidates.set(peerId, []);
-  audioState.makingOffers.set(peerId, false);
-  audioState.stream.getTracks().forEach((track) => peer.addTrack(track, audioState.stream));
-  peer.onicecandidate = (event) => { if (event.candidate) set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "candidate", candidate: event.candidate.toJSON() }).catch(() => {}); };
-  peer.ontrack = (event) => {
-    let audio = document.querySelector(`audio[data-peer-audio="${peerId}"]`);
-    if (!audio) { audio = document.createElement("audio"); audio.dataset.peerAudio = peerId; audio.autoplay = true; audio.playsInline = true; document.body.append(audio); }
-    audio.srcObject = event.streams[0] || new MediaStream([event.track]); audio.muted = !audioState.speaker;
-    if (audioState.speaker) audio.play().catch((error) => { audio.dataset.needsPlay = "true"; reportAudioError(error); });
-  };
-  peer.onconnectionstatechange = () => { if (["failed", "closed"].includes(peer.connectionState)) removePeer(peerId); };
-  if (shouldOffer) {
-    audioState.makingOffers.set(peerId, true);
-    try {
-      const offer = await peer.createOffer(); await peer.setLocalDescription(offer);
-      await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "offer", sdp: offer.sdp });
-    } finally { audioState.makingOffers.set(peerId, false); }
-  }
-  return peer;
+  const activeAttempt = audioState.connectionAttempts.get(peerId);
+  if (activeAttempt) return activeAttempt;
+
+  const attempt = (async () => {
+    const peer = new RTCPeerConnection({
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require",
+      iceCandidatePoolSize: 10
+    });
+    audioState.peers.set(peerId, peer);
+    audioState.pendingCandidates.set(peerId, []);
+    audioState.makingOffers.set(peerId, false);
+    audioState.stream.getTracks().forEach((track) => peer.addTrack(track, audioState.stream));
+    peer.onicecandidate = (event) => {
+      if (event.candidate) {
+        set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), {
+          type: "candidate", candidate: event.candidate.toJSON()
+        }).catch(() => {});
+      }
+    };
+    peer.ontrack = (event) => {
+      let audio = document.querySelector(`audio[data-peer-audio="${peerId}"]`);
+      if (!audio) { audio = document.createElement("audio"); audio.dataset.peerAudio = peerId; audio.autoplay = true; audio.playsInline = true; document.body.append(audio); }
+      audio.srcObject = event.streams[0]; audio.muted = !audioState.speaker;
+      if (audioState.speaker) audio.play().catch(() => {});
+    };
+    peer.onconnectionstatechange = () => { if (["failed", "closed"].includes(peer.connectionState)) removePeer(peerId); };
+    if (shouldOffer) {
+      audioState.makingOffers.set(peerId, true);
+      try {
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+        await set(push(ref(db, `rooms/${state.roomCode}/signals/${peerId}/${audioState.id}`)), { type: "offer", sdp: offer.sdp });
+      } finally { audioState.makingOffers.set(peerId, false); }
+    }
+    return peer;
+  })();
+  audioState.connectionAttempts.set(peerId, attempt);
+  try { return await attempt; }
+  finally { if (audioState.connectionAttempts.get(peerId) === attempt) audioState.connectionAttempts.delete(peerId); }
 }
 function removePeer(peerId) {
   const peer = audioState.peers.get(peerId);
   peer?.close();
-  audioState.peers.delete(peerId); audioState.pendingCandidates.delete(peerId); audioState.makingOffers.delete(peerId);
+  audioState.peers.delete(peerId); audioState.connectionAttempts.delete(peerId); audioState.pendingCandidates.delete(peerId); audioState.makingOffers.delete(peerId); audioState.signalQueues.delete(peerId);
   document.querySelector(`audio[data-peer-audio="${peerId}"]`)?.remove();
 }
 async function flushCandidates(peerId, peer) {
@@ -285,15 +297,27 @@ async function handleSignal(peerId, signal) {
     if (peer.remoteDescription) { try { await peer.addIceCandidate(signal.candidate); } catch (_) {} } else audioState.pendingCandidates.get(peerId)?.push(signal.candidate);
   }
 }
+function queueSignal(peerId, signal) {
+  if (!signal) return;
+  const previous = audioState.signalQueues.get(peerId) || Promise.resolve();
+  const queued = previous
+    .catch(() => {})
+    .then(() => handleSignal(peerId, signal))
+    .catch(() => {});
+  audioState.signalQueues.set(peerId, queued);
+  queued.finally(() => {
+    if (audioState.signalQueues.get(peerId) === queued) audioState.signalQueues.delete(peerId);
+  });
+}
 function stopAudio() {
   audioState.subscriptions.forEach((unsubscribe) => unsubscribe?.()); audioState.subscriptions = [];
   audioState.peers.forEach((peer) => peer.close()); audioState.peers.clear(); audioState.stream?.getTracks().forEach((track) => track.stop());
   document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => audio.remove());
   if (state.roomCode && audioState.initialized) remove(ref(db, `rooms/${state.roomCode}/users/${audioState.id}`)).catch(() => {});
-  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.lastError = ""; audioState.seenSignals.clear(); audioState.pendingCandidates.clear(); audioState.makingOffers.clear();
+  audioState.stream = null; audioState.initialized = false; audioState.mic = false; audioState.seenSignals.clear(); audioState.connectionAttempts.clear(); audioState.pendingCandidates.clear(); audioState.makingOffers.clear(); audioState.signalQueues.clear();
 }
-function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; if (audioState.speaker) audio.play().catch(reportAudioError); }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
-function enableSound() { audioState.speaker = true; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = false; audio.play().catch(reportAudioError); }); notify("Room audio on.", "success"); render(); }
+function toggleSound() { audioState.speaker = !audioState.speaker; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = !audioState.speaker; if (audioState.speaker) audio.play().catch(() => {}); }); notify(audioState.speaker ? "Room audio on." : "Room audio muted.", "success"); render(); }
+function enableSound() { audioState.speaker = true; document.querySelectorAll("audio[data-peer-audio]").forEach((audio) => { audio.muted = false; audio.play().catch(() => {}); }); notify("Room audio on.", "success"); render(); }
 
 async function createRoom() {
   if (state.busy) return;
@@ -339,7 +363,7 @@ async function registerPlayerInRoom(code, knownRoom = null) {
   const result = await runTransaction(targetRoomRef, (currentRoom) => {
     // A new browser context invokes the first transaction callback with its
     // empty local cache. The room was fetched above, so use that snapshot only
-  // to seed the transaction; Supabase retries against the authoritative
+  // to seed the transaction; Oracle backend retries against the authoritative
     // server value before committing if it is stale.
     const seedRoom = currentRoom && typeof currentRoom === "object"
       ? currentRoom
@@ -410,28 +434,15 @@ async function joinRandomRoom() {
   if (state.busy || state.randomBusy) return;
   state.busy = true; state.randomBusy = true; render();
   try {
-    const rooms = Object.fromEntries(await loadPublicRandomRooms());
-    const candidates = Object.entries(rooms).filter(([, room]) => {
-      const players = Object.values(room?.players || {});
-      const realUsers = players.filter((player) => player?.playerType !== "Bot").length;
-      const hasBots = players.some((player) => player?.playerType === "Bot");
-      return room?.isPublic === true && room?.gameStarted !== true && room?.startingGame !== true && !isFinalResult(room?.result) && !room?.winner && realUsers < 10 && (players.length < 10 || hasBots) && !room?.quitPlayers?.[state.playerId];
-    }).sort(([, firstRoom], [, secondRoom]) => Number(secondRoom?.createdAt || 0) - Number(firstRoom?.createdAt || 0));
-    for (const [code, room] of candidates) {
-      if (await registerPlayerInRoom(code, room)) {
-        localStorage.setItem("lastRoom", code);
-        await enterRoom(code);
-        return;
-      }
-    }
-    const roomCode = `room_${Date.now()}`;
-    const timestamp = now();
-    const players = { [state.playerId]: playerRecord(timestamp) };
-    botNamesForRoom(roomCode).forEach((name, index) => {
-      const id = `bot_${timestamp}_${index}`;
-      players[id] = botRecord(id, name, timestamp);
+    // The server owns random-room discovery and claiming. Web and mobile now
+    // use the same atomic operation, so they cannot both miss a waiting room.
+    const result = await claimRandomRoom({
+      playerId: state.playerId,
+      playerName: localStorage.getItem("playerName") || "",
+      botNames: botNamesForRoom("random"),
     });
-    await set(ref(db, `rooms/${roomCode}`), { isPublic: true, gameStarted: false, startingGame: false, host: state.playerId, maxScore: 2000, players, createdAt: timestamp, createdReadable: new Date(timestamp).toISOString() });
+    const roomCode = result?.code;
+    if (!roomCode) throw new Error("The random room service returned no room.");
     localStorage.setItem("lastRoom", roomCode);
     await enterRoom(roomCode);
   } catch (error) { notify(error.message || "Could not join a room. Please try again.", "error"); }
@@ -440,7 +451,7 @@ async function joinRandomRoom() {
 
 async function enterRoom(code) {
   closeSubscriptions();
-  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.messageKeys = new Set(); state.messagesReady = false;
+  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.roundStartedAt = null; state.messageKeys = new Set(); state.messagesReady = false;
   state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
@@ -465,7 +476,13 @@ function subscribeToRoom() {
       state.roundStartedAt = nextRoundStartedAt;
       startTimer(nextRoundStartedAt);
     }
-    if (!state.gameStarted || state.isShuffling) clearInterval(state.timerInterval);
+    if (state.gameStarted && !state.isShuffling && nextRoundStartedAt) queueBotTurn(nextRoundStartedAt);
+    if (!state.gameStarted || state.isShuffling) {
+      clearInterval(state.timerInterval);
+      clearTimeout(state.botTurnTimer);
+      state.botTurnTimer = null;
+      state.queuedBotRoundKey = "";
+    }
     render();
   }));
   state.unsubscribers.push(onValue(roomRef("messages"), (snapshot) => {
@@ -476,7 +493,10 @@ function subscribeToRoom() {
     state.messagesReady = true;
     const incomingMessages = newMessages.filter((message) => message.senderId !== state.playerId);
     const incomingMessage = incomingMessages[incomingMessages.length - 1];
-    if (!state.chatOpen && incomingMessage) {
+    // Keep the notification visible even when the chat panel is open. A new
+    // message can arrive while the user is reading or typing, and the toast
+    // is still useful feedback that the room received it.
+    if (incomingMessage) {
       const sender = incomingMessage.sender?.toString().trim() || "New message";
       const text = incomingMessage.message?.toString().trim() || "";
       const preview = text.length > 75 ? `${text.slice(0, 75)}…` : text;
@@ -509,6 +529,44 @@ function startTimer(roundStartedAt) {
   const started = Number(roundStartedAt) || now();
   const tick = () => { state.timer = Math.max(0, 60 - Math.floor((now() - started) / 1000)); if (state.timer === 0) clearInterval(state.timerInterval); render(); };
   tick(); state.timerInterval = setInterval(tick, 1000);
+}
+
+function queueBotTurn(roundKey) {
+  if (!roundKey || !state.gameStarted || state.result || state.isShuffling || !isHost() || state.queuedBotRoundKey === String(roundKey)) return;
+  state.queuedBotRoundKey = String(roundKey);
+  clearTimeout(state.botTurnTimer);
+  state.botTurnTimer = setTimeout(() => {
+    state.botTurnTimer = null;
+    playBotTurn(String(roundKey));
+  }, 2000);
+}
+
+async function playBotTurn(roundKey) {
+  if (!state.gameStarted || state.result || state.isShuffling || !isHost()) return;
+  try {
+    const snapshot = await get(roomRef());
+    const room = snapshot.val() || {};
+    if (room.gameStarted !== true || room.startingGame === true || room.host !== state.playerId || String(room.roundStartedAt) !== roundKey || room.result || room.isShuffling === true) return;
+
+    const players = Object.entries(room.players || {}).map(([id, player]) => ({ ...(player || {}), id: player?.id || id }));
+    const botPolice = players.find((player) => player.role === "Police" && isBotPlayer(player));
+    const thief = players.find((player) => player.role === "Thief");
+    if (!botPolice || !thief) return;
+    const targets = shuffled(players.filter((player) => player.id !== botPolice.id && player.role));
+    if (!targets.length) return;
+
+    // Only the room host runs bot actions. The transaction prevents a second
+    // browser tab from making the same bot guess for this round.
+    const lock = await runTransaction(roomRef("botTurn"), (current) => {
+      if (current?.roundKey?.toString() === roundKey) return;
+      return { roundKey, botId: botPolice.id, createdAt: now() };
+    });
+    if (!lock.committed || !state.gameStarted || state.result) return;
+    state.players = room.players || {};
+    await guess(targets[0].id, botPolice.id);
+  } catch (error) {
+    console.debug("Bot turn failed:", error);
+  }
 }
 
 async function saveName(name) {
@@ -648,8 +706,8 @@ async function restartGame() {
     state.busy = false;
   }
 }
-async function guess(targetId) {
-  const current = me(); const target = state.players[targetId];
+async function guess(targetId, policeId = state.playerId) {
+  const current = state.players[policeId]; const target = state.players[targetId];
   if (!current || current.role !== "Police" || state.result || !target) return;
   const correct = target.role === "Thief";
   const guessedName = displayName(target);
@@ -749,27 +807,14 @@ async function leaveRoom(ask = true) {
 async function sendMessage(message) {
   const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
   const sender = displayName(me());
-  try {
-    await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
-    return true;
-  } catch (error) {
-    console.error("Message send failed", error);
-    notify("Could not send the message. Check your connection and try again.", "error");
-    return false;
-  }
+  await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
 }
 async function sendReaction(emoji) {
   const sender = displayName(me());
   const reactionRef = push(roomRef("reactions"));
   state.reactionKeys.add(reactionRef.key);
-  try {
-    await set(reactionRef, { emoji, sender, timestamp: serverTimestamp() });
-    showReaction(emoji, sender);
-  } catch (error) {
-    state.reactionKeys.delete(reactionRef.key);
-    console.error("Reaction send failed", error);
-    notify("Could not send the reaction. Check your connection and try again.", "error");
-  }
+  await set(reactionRef, { emoji, sender, timestamp: serverTimestamp() });
+  showReaction(emoji, sender);
 }
 async function sendAudioSticker(sticker) {
   if (!sticker || !state.roomCode) return;
@@ -827,9 +872,7 @@ function showAudioSticker(reaction, sender) {
   setTimeout(() => bubble.remove(), 5500);
 }
 function shareRoom() {
-  // Keep room-code sharing on the existing Netlify entry point. The game UI
-  // itself remains hosted on GitHub Pages.
-  const link = `https://zingy-cuchufli-635f59.netlify.app/${encodeURIComponent(state.roomCode)}`;
+  const link = `${location.origin}${location.pathname.replace(/\/$/, "")}/${state.roomCode}`;
   const text = `🎮 Join my Police • Thief game room!\nRoom Code: ${state.roomCode}\n${link}`;
   if (navigator.share) navigator.share({ title: "Police • Thief", text, url: link }).catch(() => {}); else { navigator.clipboard?.writeText(text); notify("Room link copied.", "success"); }
 }
@@ -914,7 +957,7 @@ function bindEvents() {
   });
   $("#room-code")?.addEventListener("keydown", (event) => { if (event.key === "Enter") joinRoom(event.target.value); });
   $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
-  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; if (await sendMessage(form.message.value)) form.reset(); });
+  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
 }
 async function showEmojiPicker() {
   await loadAudioStickerCatalog();
@@ -924,8 +967,7 @@ async function showEmojiPicker() {
   document.querySelectorAll("[data-sticker-index]").forEach((button) => button.addEventListener("click", async () => { closeModal(); await sendAudioSticker(audioStickers[Number(button.dataset.stickerIndex)]); }));
 }
 
-window.addEventListener("beforeunload", () => { updatePresence(false); stopAudio(); });
-window.addEventListener("pagehide", () => stopAudio());
+window.addEventListener("beforeunload", () => updatePresence(false));
 window.addEventListener("online", () => state.roomCode && updatePresence(true));
 document.addEventListener("visibilitychange", () => state.roomCode && updatePresence(!document.hidden));
 

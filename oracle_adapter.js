@@ -84,6 +84,7 @@ class Reference {
 export const db = {};
 export const serverTimestamp = () => Date.now();
 export const ref = (_db, path = "") => new Reference(path);
+export const joinRandomRoom = async ({ playerId, playerName, botNames = [] }) => request("room:random-join", { playerId, playerName, botNames });
 export const get = async (reference) => {
   const result = await request("room:read", { path: reference.path, orderBy: reference.orderBy, endAt: reference.end, limitToLast: reference.limit });
   if (result?.code) applyRoom({ code: result.code, data: result.data, version: result.version });
