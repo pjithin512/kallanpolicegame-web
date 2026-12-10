@@ -638,10 +638,29 @@ async function removePlayer(id) {
   if (player.isReady) return notify("The player is already ready or cannot be removed now.", "error");
   if (!confirm(`Remove ${player.name || "this player"} from the room?`)) return;
   try {
-    const targetSnapshot = await get(roomRef(`players/${id}`));
-    const currentPlayer = targetSnapshot.val();
-    if (!currentPlayer || currentPlayer.isReady === true) return notify("The player is already ready or cannot be removed now.", "error");
-    await update(roomRef(), { [`players/${id}`]: null, [`removedPlayers/${id}`]: true });
+    const result = await runTransaction(roomRef(), (currentRoom) => {
+      if (!currentRoom || typeof currentRoom !== "object") return;
+      const room = { ...currentRoom };
+      if (room.gameStarted === true || room.startingGame === true) return;
+      const players = { ...(room.players || {}) };
+      const target = players[id];
+      if (!target || target.isReady === true) return;
+      delete players[id];
+      room.removedPlayers = { ...(room.removedPlayers || {}), [id]: true };
+      const currentHost = players[room.host];
+      if (!currentHost || isBotPlayer({ ...(currentHost || {}), id: room.host })) {
+        const nextHost = Object.entries(players).find(([playerId, candidate]) => !isBotPlayer({ ...(candidate || {}), id: playerId }))?.[0];
+        if (!nextHost) return;
+        room.host = nextHost;
+      }
+      room.players = players;
+      return room;
+    });
+    if (!result.committed) return notify("The player is already ready or cannot be removed now.", "error");
+    const updatedRoom = result.snapshot.val() || {};
+    state.players = updatedRoom.players || {};
+    state.host = updatedRoom.host || state.host;
+    render();
   } catch (error) {
     notify("Could not remove this player. Try again.", "error");
   }
