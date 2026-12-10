@@ -49,7 +49,7 @@ function applyRoom(room) {
 }
 socket.on("room:changed", applyRoom);
 
-function request(event, payload) {
+function request(event, payload, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const id = `web_${Date.now()}_${requestNumber++}`;
     pending.set(id, { resolve, reject });
@@ -57,7 +57,7 @@ function request(event, payload) {
     setTimeout(() => {
       const item = pending.get(id);
       if (item) { pending.delete(id); item.reject(new Error("Oracle request timed out.")); }
-    }, 20000);
+    }, timeoutMs);
   });
 }
 
@@ -84,7 +84,7 @@ class Reference {
 export const db = {};
 export const serverTimestamp = () => Date.now();
 export const ref = (_db, path = "") => new Reference(path);
-export const joinRandomRoom = async ({ playerId, playerName, botNames = [] }) => request("room:random-join", { playerId, playerName, botNames });
+export const joinRandomRoom = async ({ playerId, playerName, botNames = [] }) => request("room:random-join", { playerId, playerName, botNames }, 5000);
 export const get = async (reference) => {
   const result = await request("room:read", { path: reference.path, orderBy: reference.orderBy, endAt: reference.end, limitToLast: reference.limit });
   if (result?.code) applyRoom({ code: result.code, data: result.data, version: result.version });

@@ -430,18 +430,67 @@ async function loadPublicRandomRooms() {
   });
 }
 
+async function joinRandomRoomWithLegacyServer() {
+  const rooms = Object.fromEntries(await loadPublicRandomRooms());
+  const candidates = Object.entries(rooms).filter(([, room]) => {
+    const players = Object.values(room?.players || {});
+    const realUsers = players.filter((player) => !isBotPlayer(player)).length;
+    const hasBots = players.some((player) => isBotPlayer(player));
+    return room?.isPublic === true &&
+      room?.gameStarted !== true &&
+      room?.startingGame !== true &&
+      !isFinalResult(room?.result) &&
+      !room?.winner &&
+      realUsers < 10 &&
+      (players.length < 10 || hasBots) &&
+      !room?.quitPlayers?.[state.playerId];
+  }).sort(([, firstRoom], [, secondRoom]) => Number(secondRoom?.createdAt || 0) - Number(firstRoom?.createdAt || 0));
+
+  for (const [code, room] of candidates) {
+    if (await registerPlayerInRoom(code, room)) return code;
+  }
+
+  const roomCode = `room_${Date.now()}`;
+  const timestamp = now();
+  const players = { [state.playerId]: playerRecord(timestamp) };
+  botNamesForRoom(roomCode).forEach((name, index) => {
+    const id = `bot_${timestamp}_${index}`;
+    players[id] = botRecord(id, name, timestamp);
+  });
+  await set(ref(db, `rooms/${roomCode}`), {
+    isPublic: true,
+    gameStarted: false,
+    startingGame: false,
+    host: state.playerId,
+    maxScore: 2000,
+    players,
+    createdAt: timestamp,
+    createdReadable: new Date(timestamp).toISOString(),
+  });
+  return roomCode;
+}
+
 async function joinRandomRoom() {
   if (state.busy || state.randomBusy) return;
   state.busy = true; state.randomBusy = true; render();
   try {
     // The server owns random-room discovery and claiming. Web and mobile now
     // use the same atomic operation, so they cannot both miss a waiting room.
-    const result = await claimRandomRoom({
-      playerId: state.playerId,
-      playerName: localStorage.getItem("playerName") || "",
-      botNames: botNamesForRoom("random"),
-    });
-    const roomCode = result?.code;
+    let roomCode;
+    try {
+      const result = await claimRandomRoom({
+        playerId: state.playerId,
+        playerName: localStorage.getItem("playerName") || "",
+        botNames: botNamesForRoom("random"),
+      });
+      roomCode = result?.code;
+    } catch (error) {
+      // Older Oracle services do not know room:random-join and otherwise make
+      // the button wait for the full request timeout. Keep the web client
+      // usable while that service is being upgraded.
+      console.debug("Shared random matchmaking unavailable; using legacy flow.", error);
+      roomCode = await joinRandomRoomWithLegacyServer();
+    }
     if (!roomCode) throw new Error("The random room service returned no room.");
     localStorage.setItem("lastRoom", roomCode);
     await enterRoom(roomCode);
