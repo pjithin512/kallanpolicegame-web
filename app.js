@@ -13,7 +13,7 @@ const state = {
   isPublic: false,
   isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
-  timer: 60, timerInterval: null, roundStartedAt: null, botTurnTimer: null, queuedBotRoundKey: "", busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
+  timer: 60, timerInterval: null, roundStartedAt: null, timeoutRoundKey: "", botTurnTimer: null, queuedBotRoundKey: "", busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
 };
 const audioState = { id: `web_${randomId()}`, stream: null, peers: new Map(), connectionAttempts: new Map(), pendingCandidates: new Map(), makingOffers: new Map(), signalQueues: new Map(), seenSignals: new Set(), subscriptions: [], mic: false, speaker: true, initialized: false };
 localStorage.setItem("playerId", state.playerId);
@@ -84,6 +84,18 @@ function isBotPlayer(player) {
 }
 function isFinalResult(result = state.result) {
   return /^(🏁|🏆)/.test(result || "");
+}
+function roleRoundScore(role) {
+  return {
+    King: 1000,
+    Minister: 700,
+    Queen: 900,
+    Soldier: 600,
+    Prince: 800,
+    Princess: 800,
+    Villager: 400,
+    Hunter: 300,
+  }[role] || 0;
 }
 function roundRoles(players, { humanOnly = false } = {}) {
   const shuffledPlayers = shuffled(players);
@@ -500,7 +512,7 @@ async function joinRandomRoom() {
 
 async function enterRoom(code) {
   closeSubscriptions();
-  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.roundStartedAt = null; state.messageKeys = new Set(); state.messagesReady = false;
+  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.roundStartedAt = null; state.timeoutRoundKey = ""; state.messageKeys = new Set(); state.messagesReady = false;
   state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
@@ -523,6 +535,7 @@ function subscribeToRoom() {
     const nextRoundStartedAt = room.roundStartedAt || null;
     if (state.gameStarted && !state.isShuffling && nextRoundStartedAt !== state.roundStartedAt) {
       state.roundStartedAt = nextRoundStartedAt;
+      state.timeoutRoundKey = "";
       startTimer(nextRoundStartedAt);
     }
     if (state.gameStarted && !state.isShuffling && nextRoundStartedAt) queueBotTurn(nextRoundStartedAt);
@@ -576,7 +589,18 @@ async function updatePresence(online) {
 function startTimer(roundStartedAt) {
   clearInterval(state.timerInterval);
   const started = Number(roundStartedAt) || now();
-  const tick = () => { state.timer = Math.max(0, 60 - Math.floor((now() - started) / 1000)); if (state.timer === 0) clearInterval(state.timerInterval); render(); };
+  const roundKey = String(roundStartedAt || started);
+  const tick = () => {
+    state.timer = Math.max(0, 60 - Math.floor((now() - started) / 1000));
+    if (state.timer === 0) {
+      clearInterval(state.timerInterval);
+      if (state.timeoutRoundKey !== roundKey && (isHost() || me()?.role === "Police")) {
+        state.timeoutRoundKey = roundKey;
+        publishGuessTimeout(roundKey);
+      }
+    }
+    render();
+  };
   tick(); state.timerInterval = setInterval(tick, 1000);
 }
 
@@ -615,6 +639,36 @@ async function playBotTurn(roundKey) {
     await guess(targets[0].id, botPolice.id);
   } catch (error) {
     console.debug("Bot turn failed:", error);
+  }
+}
+
+async function publishGuessTimeout(roundKey) {
+  let timeoutMessage = "";
+  try {
+    const result = await runTransaction(roomRef(), (currentRoom) => {
+      if (!currentRoom || typeof currentRoom !== "object") return;
+      const room = { ...currentRoom };
+      if (room.gameStarted !== true || room.isShuffling === true || room.result || String(room.roundStartedAt) !== String(roundKey) || room.guessTimedOut === true) return;
+      const players = Object.entries(room.players || {}).map(([id, player]) => ({ ...(player || {}), id: player?.id || id }));
+      const police = players.find((player) => player.role === "Police");
+      const thief = players.find((player) => player.role === "Thief");
+      if (!police || !thief) return;
+      timeoutMessage = `⏰ Time Up! ${displayName(thief)} was the real Thief.`;
+      room.players = { ...(room.players || {}) };
+      room.players[police.id] = { ...(room.players[police.id] || {}), score: Number(police.score || 0) - 500 };
+      room.guessTimedOut = true;
+      room.result = timeoutMessage;
+      return room;
+    });
+    if (!result.committed || !timeoutMessage) return;
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    if (!state.gameStarted || state.result !== timeoutMessage || state.isShuffling) return;
+    await update(roomRef(), { isShuffling: true });
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await reshuffleRoles();
+  } catch (error) {
+    if (state.roundStartedAt && String(state.roundStartedAt) === String(roundKey)) state.timeoutRoundKey = "";
+    console.debug("Guess timeout failed:", error);
   }
 }
 
@@ -777,15 +831,61 @@ async function restartGame() {
 async function guess(targetId, policeId = state.playerId) {
   const current = state.players[policeId]; const target = state.players[targetId];
   if (!current || current.role !== "Police" || state.result || !target) return;
-  const correct = target.role === "Thief";
-  const guessedName = displayName(target);
-  const thiefName = displayName(playerList().find((player) => player.role === "Thief"));
-  const message = correct ? `✅ Police guessed ${guessedName} correctly: ${thiefName} was the Thief!` : `❌ Wrong guess! 😅 Police guessed ${guessedName}. ${thiefName} was the real Thief.`;
-  const updates = { result: message };
-  updates[`players/${current.id}/score`] = Number(current.score || 0) + (correct ? 1000 : -500);
-  await update(roomRef(), updates);
+  let resultMessage = "";
+  try {
+    const transaction = await runTransaction(roomRef(), (currentRoom) => {
+      if (!currentRoom || typeof currentRoom !== "object") return;
+      const room = { ...currentRoom };
+      if (room.gameStarted !== true || room.result || room.isShuffling === true) return;
+      const players = Object.entries(room.players || {}).map(([id, player]) => ({ ...(player || {}), id: player?.id || id }));
+      const police = players.find((player) => player.id === policeId && player.role === "Police");
+      const targetPlayer = players.find((player) => player.id === targetId);
+      const thief = players.find((player) => player.role === "Thief");
+      if (!police || !targetPlayer || !thief) return;
+
+      const correct = targetPlayer.role === "Thief";
+      const guessedName = displayName(targetPlayer);
+      const thiefName = displayName(thief);
+      const scores = Object.fromEntries(players.map((player) => [player.id, Number(player.score || 0)]));
+      if (correct) {
+        scores[police.id] += 500;
+        resultMessage = `✅ Police guessed ${guessedName} correctly: ${thiefName} was the Thief!`;
+      } else {
+        scores[police.id] -= 500;
+        scores[thief.id] += 500;
+        resultMessage = `❌ Wrong guess! 😅 Police guessed ${guessedName}. ${thiefName} was the real Thief.`;
+      }
+      players.forEach((player) => {
+        if (player.id !== police.id && player.id !== thief.id) scores[player.id] += roleRoundScore(player.role);
+      });
+
+      const updatedPlayers = { ...(room.players || {}) };
+      players.forEach((player) => {
+        updatedPlayers[player.id] = { ...(updatedPlayers[player.id] || {}), score: scores[player.id] };
+      });
+      room.players = updatedPlayers;
+      const winner = players
+        .map((player) => ({ ...player, score: scores[player.id] }))
+        .filter((player) => player.score >= Number(room.maxScore || 2000))
+        .sort((first, second) => second.score - first.score)[0];
+      if (winner) {
+        room.gameStarted = false;
+        room.startingGame = false;
+        room.result = `🏆 ${displayName(winner)} wins with ${winner.score} points!`;
+        room.winner = { id: winner.id, name: displayName(winner), score: winner.score };
+      } else {
+        room.result = resultMessage;
+      }
+      return room;
+    });
+    if (!transaction.committed) return;
+  } catch (error) {
+    console.debug("Score update failed:", error);
+    notify("Could not update the score. Please try again.", "error");
+    return;
+  }
   await new Promise((resolve) => setTimeout(resolve, 5000));
-  if (!state.gameStarted || state.result !== message || state.isShuffling) return;
+  if (!state.gameStarted || state.result !== resultMessage || state.isShuffling) return;
   await update(roomRef(), { isShuffling: true });
   await new Promise((resolve) => setTimeout(resolve, 2000));
   await reshuffleRoles();
