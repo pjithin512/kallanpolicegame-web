@@ -11,7 +11,7 @@ const state = {
   view: "home", roomCode: "", playerId: localStorage.getItem("playerId") || randomId(),
   players: {}, host: "", maxScore: 2000, gameStarted: false, startingGame: false,
   isPublic: false,
-  isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false,
+  isShuffling: false, result: null, winner: null, messages: {}, chatOpen: false, chatDraft: "",
   scoreboardOpen: false, theme: localStorage.getItem("theme") || "light", unsubscribers: [], messageKeys: new Set(), messagesReady: false,
   timer: 60, timerInterval: null, roundStartedAt: null, timeoutRoundKey: "", botTurnTimer: null, queuedBotRoundKey: "", busy: false, randomBusy: false, reactionCutoff: 0, reactionKeys: new Set(), resultReady: false
 };
@@ -512,7 +512,7 @@ async function joinRandomRoom() {
 
 async function enterRoom(code) {
   closeSubscriptions();
-  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.result = null; state.winner = null; state.resultReady = false; state.roundStartedAt = null; state.timeoutRoundKey = ""; state.messageKeys = new Set(); state.messagesReady = false;
+  state.roomCode = code; state.view = "room"; state.isPublic = false; state.chatOpen = false; state.chatDraft = ""; state.result = null; state.winner = null; state.resultReady = false; state.roundStartedAt = null; state.timeoutRoundKey = ""; state.messageKeys = new Set(); state.messagesReady = false;
   state.reactionCutoff = now(); state.reactionKeys = new Set();
   subscribeToRoom();
   render();
@@ -975,7 +975,12 @@ async function leaveRoom(ask = true) {
 async function sendMessage(message) {
   const text = message.trim().slice(0, 160); if (!text || !state.roomCode) return;
   const sender = displayName(me());
-  await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
+  try {
+    await set(push(roomRef("messages")), { sender, senderId: state.playerId, message: text, timestamp: serverTimestamp() });
+  } catch (error) {
+    console.debug("Message send failed:", error);
+    throw new Error("Could not send the message. Please try again.");
+  }
 }
 async function sendReaction(emoji) {
   const sender = displayName(me());
@@ -1103,9 +1108,25 @@ function hostControls() {
 }
 function finalCard() { const sorted = playerList().sort((a, b) => Number(b.score || 0) - Number(a.score || 0)); const winner = sorted[0]; return `<section class="panel final-card"><div class="panel-title">🏆 <span>Final scores</span></div>${winner ? `<div class="winner"><span class="winner-icon">★</span><span class="winner-name">${escapeHTML(displayName(winner))}</span><span class="winner-score">${Number(winner.score || 0)}</span></div><div class="final-list">${sorted.map((player, index) => `<div class="score-line"><span class="rank">${index + 1}</span><strong>${escapeHTML(displayName(player, `Player ${index + 1}`))}</strong><small>${Number(player.score || 0)} pts</small></div>`).join("")}</div>` : `<p>Final scores are ready.</p>`}${isHost() ? `<div class="stack final-actions"><button class="button green" data-action="restart">${materialIcon("replay")} <span>Restart game</span></button></div>` : `<p class="final-waiting">Final scores are ready. Waiting for the host to restart.</p>`}</section>`; }
 function shufflingView() { return `<section class="shuffle-card"><span class="shuffle-icon">${materialIcon("shuffle")}</span><h2>Roles are shuffling…</h2><p>Please wait while Police and Thief are reassigned for the next round.</p><span class="spinner dark-spinner"></span></section>`; }
-function chatDock() { const sorted = Object.values(state.messages || {}).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)).slice(-3); return `${state.chatOpen ? `<div class="chat-box"><div class="chat-head">${materialIcon("forum")} <span>Live chat</span><button class="icon-button" data-action="chat-close">${materialIcon("close")}</button></div><div class="messages">${sorted.length ? sorted.map((message) => `<div class="message"><strong>${escapeHTML(message.sender)}:</strong> ${escapeHTML(message.message)}</div>`).join("") : `<span class="helper">No messages yet. Say hello!</span>`}</div><form class="chat-form" data-form="chat"><input name="message" placeholder="Say something…" maxlength="160" autocomplete="off"><button>${materialIcon("send")}</button></form></div>` : `<button class="chat-preview" data-action="chat-open">${materialIcon("forum")} <span>Show messages</span></button>`}<nav class="dock"><button class="dock-item" data-action="chat-open"><span class="dock-icon message-icon">${materialIcon(state.chatOpen ? "chat_bubble" : "mark_chat_unread")}</span><span class="dock-label">Messages</span></button><button class="dock-item" data-action="emoji"><span class="dock-icon reaction-icon">${materialIcon("emoji_emotions")}</span><span class="dock-label">React</span></button><button class="dock-item" data-action="mic"><span class="dock-icon mic-icon ${audioState.mic ? "" : "is-off"}">${materialIcon(audioState.mic ? "mic" : "mic_off")}</span><span class="dock-label">${audioState.mic ? "Mute" : "Unmute"}</span></button><button class="dock-item" data-action="sound"><span class="dock-icon sound-icon ${audioState.speaker ? "" : "is-off"}">${materialIcon(audioState.speaker ? "volume_up" : "volume_off")}</span><span class="dock-label">${audioState.speaker ? "Sound" : "Muted"}</span></button><button class="dock-item" data-action="speaker"><span class="dock-icon speaker-icon">${materialIcon("phone_in_talk")}</span><span class="dock-label">Speaker</span></button></nav>`; }
+function chatDock() { const sorted = Object.values(state.messages || {}).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0)).slice(-3); return `${state.chatOpen ? `<div class="chat-box"><div class="chat-head">${materialIcon("forum")} <span>Live chat</span><button class="icon-button" data-action="chat-close">${materialIcon("close")}</button></div><div class="messages">${sorted.length ? sorted.map((message) => `<div class="message"><strong>${escapeHTML(message.sender)}:</strong> ${escapeHTML(message.message)}</div>`).join("") : `<span class="helper">No messages yet. Say hello!</span>`}</div><form class="chat-form" data-form="chat"><input data-chat-input name="message" value="${escapeHTML(state.chatDraft)}" placeholder="Say something…" maxlength="160" autocomplete="off"><button type="submit" aria-label="Send message">${materialIcon("send")}</button></form></div>` : `<button class="chat-preview" data-action="chat-open">${materialIcon("forum")} <span>Show messages</span></button>`}<nav class="dock"><button class="dock-item" data-action="chat-open"><span class="dock-icon message-icon">${materialIcon(state.chatOpen ? "chat_bubble" : "mark_chat_unread")}</span><span class="dock-label">Messages</span></button><button class="dock-item" data-action="emoji"><span class="dock-icon reaction-icon">${materialIcon("emoji_emotions")}</span><span class="dock-label">React</span></button><button class="dock-item" data-action="mic"><span class="dock-icon mic-icon ${audioState.mic ? "" : "is-off"}">${materialIcon(audioState.mic ? "mic" : "mic_off")}</span><span class="dock-label">${audioState.mic ? "Mute" : "Unmute"}</span></button><button class="dock-item" data-action="sound"><span class="dock-icon sound-icon ${audioState.speaker ? "" : "is-off"}">${materialIcon(audioState.speaker ? "volume_up" : "volume_off")}</span><span class="dock-label">${audioState.speaker ? "Sound" : "Muted"}</span></button><button class="dock-item" data-action="speaker"><span class="dock-icon speaker-icon">${materialIcon("phone_in_talk")}</span><span class="dock-label">Speaker</span></button></nav>`; }
 function roomView() { const content = state.gameStarted ? (state.isShuffling ? shufflingView() : gameView()) : (isFinalResult() ? finalCard() : lobbyView()); return `<main class="room-app"><header class="room-header"><div class="room-title">Room: ${escapeHTML(state.roomCode)}</div><button class="icon-button" data-action="share" title="Share room">${materialIcon("share")}</button><button class="icon-button exit-button" data-action="leave" title="Quit room">${materialIcon("logout")}</button></header><div class="room-main">${content}</div>${chatDock()}</main>`; }
-function render() { document.documentElement.classList.toggle("dark", state.theme === "dark"); $("#app").innerHTML = state.view === "home" ? homeView() : roomView(); bindEvents(); }
+function render() {
+  // Room listeners can render while someone is typing. Keep the draft in
+  // state so a live player/message update does not replace the input with a
+  // fresh empty element and silently discard the text.
+  const activeInput = document.activeElement?.matches?.("[data-chat-input]") ? document.activeElement : null;
+  const selectionStart = activeInput?.selectionStart;
+  const selectionEnd = activeInput?.selectionEnd;
+  if (activeInput) state.chatDraft = activeInput.value;
+  document.documentElement.classList.toggle("dark", state.theme === "dark");
+  $("#app").innerHTML = state.view === "home" ? homeView() : roomView();
+  bindEvents();
+  if (activeInput) {
+    const nextInput = $("[data-chat-input]");
+    nextInput?.focus({ preventScroll: true });
+    if (selectionStart !== null && selectionEnd !== null) nextInput?.setSelectionRange(selectionStart, selectionEnd);
+  }
+}
 
 function bindEvents() {
   document.querySelectorAll("[data-action]").forEach((element) => element.addEventListener("click", async () => {
@@ -1125,7 +1146,25 @@ function bindEvents() {
   });
   $("#room-code")?.addEventListener("keydown", (event) => { if (event.key === "Enter") joinRoom(event.target.value); });
   $("#player-name")?.addEventListener("change", (event) => saveName(event.target.value)); $("#player-name")?.addEventListener("blur", (event) => saveName(event.target.value));
-  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value)); $("[data-form=chat]")?.addEventListener("submit", async (event) => { event.preventDefault(); const form = event.target; await sendMessage(form.message.value); form.reset(); });
+  $("#max-score")?.addEventListener("change", (event) => setMaxScore(event.target.value));
+  $("[data-chat-input]")?.addEventListener("input", (event) => { state.chatDraft = event.target.value; });
+  $("[data-form=chat]")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = form.message.value;
+    state.chatDraft = "";
+    // Clear the live element before the async write. The adapter broadcasts
+    // the room update before the write promise resolves, so render() may run
+    // while this handler is still awaiting sendMessage().
+    form.reset();
+    try {
+      await sendMessage(message);
+    } catch (error) {
+      state.chatDraft = message;
+      notify(error.message || "Could not send the message. Please try again.", "error");
+      render();
+    }
+  });
 }
 async function showEmojiPicker() {
   await loadAudioStickerCatalog();
