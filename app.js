@@ -6,6 +6,16 @@ const $ = (selector, parent = document) => parent.querySelector(selector);
 const escapeHTML = (value = "") => String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
 const now = () => Date.now();
 const randomId = () => (crypto.randomUUID ? crypto.randomUUID() : `web_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+const START_OPERATION_TIMEOUT_MS = 20000;
+function withTimeout(operation, timeoutMs = START_OPERATION_TIMEOUT_MS) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(operation),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Starting the game took too long.")), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 const state = {
   view: "home", roomCode: "", playerId: localStorage.getItem("playerId") || randomId(),
@@ -720,6 +730,9 @@ async function removePlayer(id) {
   }
 }
 async function lockRoomForStart({ minimumPlayers = null, requireReady = true } = {}) {
+  // Refresh first so an expired start lock is recovered by the service before
+  // the local transaction callback evaluates the cached room.
+  await get(roomRef());
   return runTransaction(roomRef(), (currentRoom) => {
     if (!currentRoom || typeof currentRoom !== "object") return;
     const room = { ...currentRoom };
@@ -742,10 +755,12 @@ async function lockRoomForStart({ minimumPlayers = null, requireReady = true } =
 }
 
 async function startGame() {
-  if (!isHost()) return;
+  if (!isHost() || state.busy) return;
+  state.busy = true;
+  render();
   let startLocked = false;
   try {
-    const lockResult = await lockRoomForStart();
+    const lockResult = await withTimeout(lockRoomForStart());
     if (!lockResult.committed) return notify("The room changed before starting. Check that all players are ready and try again.", "error");
     startLocked = true;
     const room = lockResult.snapshot.val() || {};
@@ -756,10 +771,13 @@ async function startGame() {
     const assignedRoles = assignment.roles;
     const updates = { gameStarted: true, startingGame: false, startingGameAt: null, result: null, winner: null, guessTimedOut: false, roundStartedAt: serverTimestamp() };
     shuffledPlayers.forEach((player, index) => { updates[`players/${player.id}/role`] = assignedRoles[index]; updates[`players/${player.id}/score`] = Number(player.score || 0); });
-    await update(roomRef(), updates);
+    await withTimeout(update(roomRef(), updates));
   } catch (error) {
-    if (startLocked) await update(roomRef(), { startingGame: false, startingGameAt: null }).catch(() => {});
+    if (startLocked) await withTimeout(update(roomRef(), { startingGame: false, startingGameAt: null })).catch(() => {});
     notify(error.message || "Could not start the game. Please try again.", "error");
+  } finally {
+    state.busy = false;
+    render();
   }
 }
 function showRestartModal() {
@@ -782,7 +800,7 @@ async function restartGame() {
   state.busy = true;
   let startLocked = false;
   try {
-    const lockResult = await lockRoomForStart({ minimumPlayers: 3, requireReady: false });
+    const lockResult = await withTimeout(lockRoomForStart({ minimumPlayers: 3, requireReady: false }));
     if (!lockResult.committed) {
       const lobbyResult = await runTransaction(roomRef(), (currentRoom) => {
         if (!currentRoom || typeof currentRoom !== "object") return;
@@ -820,9 +838,9 @@ async function restartGame() {
       updates[`players/${player.id}/score`] = 0;
       updates[`players/${player.id}/isReady`] = true;
     });
-    await update(roomRef(), updates);
+    await withTimeout(update(roomRef(), updates));
   } catch (error) {
-    if (startLocked) await update(roomRef(), { startingGame: false, startingGameAt: null }).catch(() => {});
+    if (startLocked) await withTimeout(update(roomRef(), { startingGame: false, startingGameAt: null })).catch(() => {});
     notify(error.message || "Could not restart the game. Please try again.", "error");
   } finally {
     state.busy = false;
